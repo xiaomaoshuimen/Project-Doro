@@ -1,0 +1,23 @@
+# Python 虚拟环境
+.venv/
+
+# PyCharm 配置
+.idea/
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 聊天记录与隐私数据
+history*.txt
+汐月项目对话记录.*
+
+# 临时测试文件
+test.txt
+
+# 压缩包
+*.zip
+
+# API 密钥与环境变量
+.env
+.env.*
