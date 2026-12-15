@@ -1,8 +1,11 @@
-try:
-    with open("不存在的文件.txt", "r", encoding="utf-8") as f:
-        content = f.read()
+import json
 
-except FileNotFoundError:
-    print("没有找到这个文件！")
+history = [
+    {"role": "user", "content": "你好"},
+    {"role": "assistant", "content": "你好呀！"}
+]
 
-print("程序继续运行")
+result = json.dumps(history, ensure_ascii=False, indent=4)
+
+with open("test.json", "w", encoding="utf-8") as f:
+    f.write(result)

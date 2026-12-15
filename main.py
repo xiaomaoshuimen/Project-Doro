@@ -1,8 +1,10 @@
+import json
+
 try:
-    with open("history.txt", "r", encoding="utf-8") as f:
+    with open("history.json", "r", encoding="utf-8") as f:
         content = f.read()
 
-    history = content.splitlines()
+    history = json.loads(content)
 
 except FileNotFoundError:
     history = []
@@ -14,31 +16,56 @@ print("你好呀，我是汐月，很高兴认识你！")
 while True:
     message = input("你：")
     if message not in commands:
-        history.append(message)
+        user_message = {
+            "role": "user",
+            "content": message
+        }
 
-        with open("history.txt", "a", encoding="utf-8") as f:
-            f.write(message + "\n")
+        history.append(user_message)
 
     if message == "再见":
         print("汐月：再见啦！")
         break
 
     elif "今天" in message and "不开心" in message:
-        print("汐月：怎么啦，愿意和我说说吗？")
+        reply = "怎么啦，愿意和我说说吗？"
 
     elif "今天" in message and "开心" in message:
-        print("汐月：是什么事情让你这么开心呀？")
+        reply = "是什么事情让你这么开心呀？"
+
 
     elif message == "我刚才说了什么":
-        if len(history) >= 1:
-            print("汐月：你刚才说的是", history[-1])
+
+        if len(history) >= 2:
+            print("汐月：你刚才说的是", history[-2]["content"])
+
         else:
             print("汐月：这是你和我说的第一句话呀！")
 
     elif message == "查看聊天记录":
         print("汐月：以下是我们的聊天记录。")
+
         for record in history:
-            print(record)
+
+            if record["role"] == "user":
+                print("你：", record["content"])
+
+            else:
+                print("汐月：", record["content"])
 
     else:
-        print("汐月：我在听呢，你继续说。")
+        reply = "我在听呢，你继续说。"
+    if message not in commands:
+        assistant_message = {
+            "role": "assistant",
+            "content": reply
+        }
+
+        history.append(assistant_message)
+
+        print("汐月：", reply)
+
+        result = json.dumps(history, ensure_ascii=False, indent=4)
+
+        with open("history.json", "w", encoding="utf-8") as f:
+            f.write(result)
