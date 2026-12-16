@@ -2,6 +2,7 @@
 import json
 from copy import deepcopy
 
+from interaction import say
 from pricing import save_json
 
 ROLES = ("user", "assistant")
@@ -84,11 +85,11 @@ def commit(path, book, updated):
     try:
         validate(updated)
         if load_book(path) != book:
-            print("汐月：聊天文件已在别处变更，本次操作未保存。请重新启动后再操作。")
+            say("汐月：聊天文件已在别处变更，本次操作未保存。请重新启动后再操作。")
             return False
         save_json(path, updated)
     except (OSError, ValueError):
-        print("汐月：本次操作未保存，原聊天记录未变。请检查文件格式、权限或磁盘空间。")
+        say("汐月：本次操作未保存，原聊天记录未变。请检查文件格式、权限或磁盘空间。")
         return False
     book.update(updated)
     return True

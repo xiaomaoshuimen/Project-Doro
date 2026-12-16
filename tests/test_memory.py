@@ -55,11 +55,81 @@ class TestMemory(unittest.TestCase):
         out = self.chat("查看记忆 跑步")
         self.assertIn("我喜欢跑步", out)
         self.assertNotIn("蓝色", out)
-        self.chat("修改记忆 1 我喜欢绿色", "忘记 2", "记住 我喜欢写日记")
+        self.chat("修改记忆 1 我喜欢绿色", "忘记 2", "确认删除", "记住 我喜欢写日记")
         self.assertEqual([(i["id"], i["text"]) for i in self.items()],
                          [(1, "我喜欢绿色"), (3, "我喜欢写日记")])
         self.assertFalse(main.HISTORY_FILE.exists())
         self.assertFalse(billing.STATS_FILE.exists())
+
+    def test_no_memory_explains_why_there_is_no_id(self):
+        for command in ("查看记忆", "忘记 1", "修改记忆 1 我喜欢看海"):
+            out = self.chat(command)
+            self.assertIn("还没有长期记忆", out)
+            self.assertIn("暂时没有编号", out)
+            self.assertNotIn("即将删除", out)
+        self.assertFalse(self.path.exists())
+        self.create.assert_not_called()
+
+    def test_missing_memory_id_shows_only_valid_numbers(self):
+        self.chat("记住 我喜欢茶", "记住 我喜欢跑步", "忘记 1", "确认删除")
+        before = self.path.read_bytes()
+        for command in ("忘记 1", "修改记忆 3 测试"):
+            out = self.chat(command)
+            self.assertIn("可用编号为 2。", out)
+            self.assertNotIn("我喜欢跑步", out)
+            self.assertNotIn("即将删除", out)
+            self.assertEqual(self.path.read_bytes(), before)
+        out = self.chat("查看记忆")
+        self.assertIn("[2] 我喜欢跑步", out)
+        self.assertIn("共 1 条", out)
+        self.create.assert_not_called()
+
+    def test_forget_needs_separate_confirmation(self):
+        self.chat("记住 我喜欢看海", "记住 我喜欢看书")
+        before = self.path.read_bytes()
+        for command in ("忘记 1", "忘记记忆 1", "汐月，忘记：1"):
+            for answer in ("", "取消", "确认", "确认删除吗", "查看统计", EOFError(), KeyboardInterrupt()):
+                with self.subTest(command=command, answer=answer):
+                    out = self.chat(command, answer)
+                    self.assertIn("第 1 条长期记忆「我喜欢看海」", out)
+                    self.assertIn("已取消", out)
+                    self.assertEqual(self.path.read_bytes(), before)
+        out = self.chat("忘记 1 确认删除", "忘记 99", "确认删除")
+        self.assertNotIn("即将删除", out)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.create.assert_not_called()
+        self.assertFalse(main.HISTORY_FILE.exists())
+        self.assertFalse(billing.STATS_FILE.exists())
+
+    def test_confirmed_forget_keeps_other_records(self):
+        self.chat("记住 我喜欢看海", "记住 我喜欢看书", "你好")
+        history = main.HISTORY_FILE.read_bytes()
+        stats = billing.STATS_FILE.read_bytes()
+        out = self.chat("忘记记忆 1", "确认删除", "查看记忆")
+        self.assertIn("已忘记第 1 条", out)
+        self.assertEqual([(m["id"], m["text"]) for m in self.items()], [(2, "我喜欢看书")])
+        self.assertEqual(main.HISTORY_FILE.read_bytes(), history)
+        self.assertEqual(billing.STATS_FILE.read_bytes(), stats)
+        self.assertEqual(self.create.call_count, 1)
+
+    def test_changed_memory_is_not_deleted(self):
+        self.chat("记住 我喜欢看海")
+        def confirm_after_edit(prompt):
+            self.assertIn("确认删除", prompt)
+            memory.handle_command(self.path, "修改记忆 1 我喜欢看书", [])
+            return "确认删除"
+        with redirect_stdout(io.StringIO()), patch("builtins.input", side_effect=confirm_after_edit):
+            memory.handle_command(self.path, "忘记 1", [])
+        self.assertEqual(self.items()[0]["text"], "我喜欢看书")
+
+    def test_forget_write_failure(self):
+        self.chat("记住 我喜欢看海")
+        before = self.path.read_bytes()
+        with patch("memory.save_json", side_effect=OSError()):
+            out = self.chat("忘记 1", "确认删除")
+        self.assertNotIn("已忘记", out)
+        self.assertIn("未保存", out)
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_manual_previous(self):
         self.chat("记住这件事")
@@ -159,7 +229,7 @@ class TestMemory(unittest.TestCase):
         self.chat("我叫什么")
         self.assertNotIn("阿辰", self.prompt())
         self.assertIn("阿明", self.prompt())
-        self.chat("忘记 1")
+        self.chat("忘记 1", "确认删除")
         self.chat("你知道我的名字吗")
         self.assertNotIn("阿辰", self.prompt())
         self.assertNotIn("阿明", self.prompt())

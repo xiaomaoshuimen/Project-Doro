@@ -28,3 +28,6 @@ test.txt
 prices_cache.json
 usage_stats.json
 .xiyue-*.tmp
+
+# 桌宠位置、大小与显示偏好
+pet_settings.json

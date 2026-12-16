@@ -3,6 +3,8 @@ import json
 import re
 from datetime import date
 
+from interaction import say
+from chat_commands import confirm_delete
 from conversations import get_last_message
 from pricing import beijing_now, save_json
 
@@ -11,7 +13,9 @@ MODES = {"开启自动记忆": "自动", "关闭自动记忆": "手动", "暂停
 HELP = """汐月：可以这样管理长期记忆
   记住 我喜欢看海    或在聊天后输入「记住这件事」
   查看记忆          查看记忆 看海
+  每条记忆前的 [数字] 是记忆编号，输入时只填数字。
   修改记忆 1 我更喜欢爬山    忘记 1
+  忘记前请核对编号和内容，再单独输入「确认删除」。其他输入取消。
   关闭自动记忆 / 开启自动记忆 / 暂停记忆
   手动模式仍会参考旧记忆。暂停时不提取也不引用，仍可管理。
   修改、忘记或暂停会让模型从新一段对话开始，原聊天记录仍可在本机查看。"""
@@ -49,7 +53,7 @@ def load_memory(path):
     except FileNotFoundError:
         return {"next_id": 1, "mode": "自动", "items": [], "start": 0}
     except (OSError, ValueError, KeyError, TypeError):
-        print("  无法读取 memories.json，已保留原文件。本轮不使用长期记忆。")
+        say("  无法读取 memories.json，已保留原文件。本轮不使用长期记忆。")
         return None
 
 
@@ -58,7 +62,7 @@ def save_memory(path, data):
         save_json(path, data)
         return True
     except (OSError, ValueError):
-        print("  记忆未保存，请检查文件权限和磁盘空间。")
+        say("  记忆未保存，请检查文件权限和磁盘空间。")
         return False
 
 
@@ -117,16 +121,38 @@ def remember(data, text, start, kind="手记", number=None):
     return f"{action} [{target['id']}] {text}"
 
 
+EMPTY_HINT = "还没有长期记忆，暂时没有编号。可以输入「记住 我喜欢看海」保存一条。"
+
+
+def find_memory(data, number):
+    """只按长期记忆的实际编号查找，删除后留下的空号不会自动补齐。"""
+    items = data["items"]
+    if not items:
+        say("汐月：" + EMPTY_HINT)
+        return None
+    for item in items:
+        if item["id"] == number:
+            return item
+    ids = "、".join(str(item["id"]) for item in items[:10])
+    if len(items) > 10:
+        ids += "…"
+    say(f"汐月：没有编号为 {number} 的长期记忆。可用编号为 {ids}。输入「查看记忆」核对内容。")
+    return None
+
+
 def show_memory(data, keyword):
-    print(f"汐月：长期记忆（当前模式：{data['mode']}）")
+    say(f"汐月：长期记忆（当前模式：{data['mode']}，共 {len(data['items'])} 条）")
+    if not data["items"]:
+        say("  " + EMPTY_HINT)
+        return
     found = False
     for item in data["items"]:
         if keyword.casefold() in item["text"].casefold():
             found = True
-            print(f"  [{item['id']}] {item['text']}  "
+            say(f"  [{item['id']}] {item['text']}  "
                   f"（{item['source']} · {item['kind']} · {item['date']}）")
     if not found:
-        print("  没有匹配的记忆。" if keyword else "  还没有长期记忆。")
+        say("  没有匹配的记忆。输入「查看记忆」可列出全部编号。")
 
 
 def handle_command(path, message, history, start=None):
@@ -134,7 +160,7 @@ def handle_command(path, message, history, start=None):
     if start is None:
         start = len(history)
     if message == "记忆帮助":
-        print(HELP)
+        say(HELP)
         return True
     # 「忘记带伞了」等日常话语仍走聊天，避免误删。
     match = re.fullmatch(
@@ -161,29 +187,39 @@ def handle_command(path, message, history, start=None):
             if value in ("这件事", "这句话", "上一句"):
                 value = get_last_message(history)
                 if not value:
-                    print("汐月：还没有上一句话，可以直接输入「记住 我喜欢看海」。")
+                    say("汐月：还没有上一句话，可以直接输入「记住 我喜欢看海」。")
                     return True
             result = remember(data, value, start)
         elif command == "修改记忆":
             edit = re.fullmatch(r"([0-9]{1,9})[：:\s]+(.+)", value)
             if not edit:
-                print("汐月：请按这个格式输入「修改记忆 1 我喜欢看海」。")
+                say("汐月：请按这个格式输入「修改记忆 1 我喜欢看海」。")
                 return True
-            result = remember(data, edit[2], start, number=int(edit[1]))
+            number = int(edit[1])
+            if find_memory(data, number) is None:
+                return True
+            result = remember(data, edit[2], start, number=number)
         else:
             if not re.fullmatch(r"[0-9]{1,9}", value):
-                print("汐月：请先查看记忆，再输入「忘记 编号」。")
+                say("汐月：请先查看记忆，再输入「忘记 编号」。")
                 return True
-            items = [item for item in data["items"] if item["id"] != int(value)]
-            if len(items) == len(data["items"]):
-                print("汐月：找不到这个编号。")
+            number = int(value)
+            target = find_memory(data, number)
+            if target is None:
                 return True
-            data["items"] = items
+            description = f"删除所有会话共享的第 {number} 条长期记忆「{target['text']}」"
+            if not confirm_delete(description, kept="其他记忆、聊天记录和用量统计"):
+                return True
+            # 等待确认时，其他窗口可能已经修改了这条记忆。
+            if load_memory(path) != data:
+                say("汐月：无法核对原来的记忆，未删除。请重新查看记忆。")
+                return True
+            data["items"].remove(target)
             # 不再将旧对话交给模型，避免刚删掉的事实从最近 20 条中再次出现。
             data["start"] = start
-            result = f"已忘记第 {value} 条，接下来从新对话开始。旧聊天仍保留在本机。"
+            result = f"已忘记第 {number} 条，接下来从新对话开始。旧聊天仍保留在本机。"
     if save_memory(path, data):
-        print("汐月：" + result)
+        say("汐月：" + result)
     return True
 
 
@@ -220,4 +256,4 @@ def save_suggestions(path, data, message, suggestions, start):
             changes.append(result)
     if changes and save_memory(path, data):
         for change in changes:
-            print("  自动记忆 · " + change)
+            say("  自动记忆 · " + change)

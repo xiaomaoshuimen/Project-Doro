@@ -2,6 +2,7 @@
 import re
 from copy import deepcopy
 
+from interaction import ask, say
 from conversations import commit, current, entries, new_session
 
 HELP = """汐月：聊天记录管理
@@ -21,31 +22,31 @@ def label(session):
 
 
 def show_sessions(book):
-    print("汐月：你的对话")
+    say("汐月：你的对话")
     for session in book["sessions"]:
         flag = " ← 当前" if session["id"] == book["active"] else ""
-        print(f"  {label(session)} · {len(session['turns'])} 轮{flag}")
+        say(f"  {label(session)} · {len(session['turns'])} 轮{flag}")
 
 
 def show_history(session):
-    print(f"汐月：{label(session)} 的聊天记录，共 {len(session['turns'])} 轮")
+    say(f"汐月：{label(session)} 的聊天记录，共 {len(session['turns'])} 轮")
     if not session["turns"]:
-        print("  这段对话还没有消息。")
+        say("  这段对话还没有消息。")
         return
     for number, (turn, role) in enumerate(entries(session), 1):
-        print(f"  [{number}] {SPEAKER[role]}：{turn[role]}")
-    print("  输入「删除消息 编号」可删除单条，输入「对话帮助」查看其他操作。")
+        say(f"  [{number}] {SPEAKER[role]}：{turn[role]}")
+    say("  输入「删除消息 编号」可删除单条，输入「对话帮助」查看其他操作。")
 
 
-def confirm_delete(description):
-    print(f"汐月：即将{description}。此操作无法撤销，长期记忆和用量统计将保留。")
+def confirm_delete(description, *, kept="长期记忆和用量统计"):
+    say(f"汐月：即将{description}。此操作无法撤销，{kept}将保留。")
     try:
-        answer = input("请输入「确认删除」继续，直接回车或输入其他内容取消：")
+        answer = ask("请输入「确认删除」继续，直接回车或输入其他内容取消：", confirmation=True)
     except (KeyboardInterrupt, EOFError):
         answer = ""
     if answer.strip() == "确认删除":
         return True
-    print("汐月：已取消，聊天记录没有改变。")
+    say("汐月：已取消，未删除任何内容。")
     return False
 
 
@@ -54,11 +55,11 @@ def delete_messages(session, action, number):
     rows = list(entries(session))
     turns = session["turns"]
     if not rows:
-        print("汐月：当前对话没有可删除的消息。")
+        say("汐月：当前对话没有可删除的消息。")
         return None
     if action == "single":
         if not 1 <= number <= len(rows):
-            print(f"汐月：当前只有 {len(rows)} 条消息，请先查看聊天记录。")
+            say(f"汐月：当前只有 {len(rows)} 条消息，请先查看聊天记录。")
             return None
         turn, role = rows[number - 1]
         value = turn.pop(role)
@@ -74,7 +75,7 @@ def delete_messages(session, action, number):
         return f"清空当前对话 {label(session)} 的全部 {len(rows)} 条消息，不影响其他对话"
 
     if not 1 <= number <= len(turns):
-        print(f"汐月：当前共有 {len(turns)} 轮，请输入范围内的正整数。")
+        say(f"汐月：当前共有 {len(turns)} 轮，请输入范围内的正整数。")
         return None
     del turns[-number:]
     count = len(rows) - len(list(entries(session)))
@@ -83,7 +84,7 @@ def delete_messages(session, action, number):
 
 def handle_chat_command(path, book, message):
     if message in ("对话帮助", "聊天记录帮助", "会话帮助"):
-        print(HELP)
+        say(HELP)
         return True
     if message == "查看聊天记录":
         show_history(current(book))
@@ -92,7 +93,7 @@ def handle_chat_command(path, book, message):
         show_sessions(book)
         return True
     if message.startswith("确认删除"):
-        print("汐月：当前没有等待确认的删除操作。")
+        say("汐月：当前没有等待确认的删除操作。")
         return True
 
     if message in ("删除最近一轮", "删除上一轮"):
@@ -107,7 +108,7 @@ def handle_chat_command(path, book, message):
         if message.startswith(("删除消息", "删除第", "删除记录", "删除聊天记录", "删除最近", "清空聊天",
                                "清空所有", "清空全部", "清空当前", "切换对话", "切换会话",
                                "删除对话", "删除会话", "新建对话", "新建会话")):
-            print("汐月：指令格式不正确，未做改动。输入「对话帮助」查看示例。")
+            say("汐月：指令格式不正确，未做改动。输入「对话帮助」查看示例。")
             return True
         return False
 
@@ -117,14 +118,14 @@ def handle_chat_command(path, book, message):
     if create:
         title = (create[1] or "").strip()
         if len(title) > 40 or (title and not title.isprintable()):
-            print("汐月：请使用 40 字以内的对话名称。")
+            say("汐月：请使用 40 字以内的对话名称。")
             return True
         new_session(updated, title)
     elif select:
         number = int(select[2])
         target = next((s for s in sessions if s["id"] == number), None)
         if target is None:
-            print("汐月：没有这个对话，请先输入「对话列表」。")
+            say("汐月：没有这个对话，请先输入「对话列表」。")
             return True
         if select[1] == "切换":
             updated["active"] = number
@@ -154,9 +155,9 @@ def handle_chat_command(path, book, message):
         return True
     if commit(path, book, updated):
         if single:
-            print("汐月：已删除这条消息。请用「查看聊天记录」核对新编号。")
+            say("汐月：已删除这条消息。请用「查看聊天记录」核对新编号。")
         elif description:
-            print(f"汐月：已删除。当前对话 {label(current(book))}。")
+            say(f"汐月：已删除。当前对话 {label(current(book))}。")
         else:
-            print(f"汐月：当前对话 {label(current(book))}。")
+            say(f"汐月：当前对话 {label(current(book))}。")
     return True

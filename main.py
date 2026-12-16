@@ -1,6 +1,7 @@
 from dotenv import dotenv_values
 from openai import OpenAI, APIConnectionError, APITimeoutError, APIStatusError
 
+from interaction import ask, say
 from chat_commands import handle_chat_command, label
 from conversations import append_turn, context, current, get_last_message, load_book, messages
 from memory import handle_command, load_memory, save_suggestions
@@ -16,7 +17,7 @@ def create_client():
     config = dotenv_values(ROOT / ".env")
     api_key = config.get("DEEPSEEK_API_KEY")
     if not api_key:
-        print("没有读取到 API 密钥，仍可使用本地指令。")
+        say("没有读取到 API 密钥，仍可使用本地指令。")
         return None
 
     return OpenAI(
@@ -54,24 +55,25 @@ def add_message(history, role, content):
     history.append(record)
 
 
-def chat(client):
+def chat(client, *, show_help=True):
     try:
         book = load_book(HISTORY_FILE)
     except (OSError, ValueError):
-        print("汐月：无法读取 history.json，原文件已保留。请检查文件格式和权限后再运行。")
+        say("汐月：无法读取 history.json，原文件已保留。请检查文件格式和权限后再运行。")
         return
     show_details = False
     memory_file = HISTORY_FILE.with_name("memories.json")
 
-    print("你好呀，我是汐月，很高兴认识你！")
-    print(f"  当前对话 {label(current(book))} · 新建对话 / 对话列表 / 查看聊天记录 / 对话帮助")
-    print("  本地指令：查看价格 / 更新价格 / 查看统计 / 我刚才说了什么 / 再见")
+    if show_help:
+        say("你好呀，我是汐月，很高兴认识你！")
+        say(f"  当前对话 {label(current(book))} · 新建对话 / 对话列表 / 查看聊天记录 / 对话帮助")
+        say("  本地指令：查看价格 / 更新价格 / 查看统计 / 我刚才说了什么 / 再见")
 
-    print("  长期记忆：记住 … / 查看记忆 / 记忆帮助。相关记忆会随聊天发给 DeepSeek，可输入「暂停记忆」。")
+        say("  长期记忆：记住 … / 查看记忆 / 记忆帮助。相关记忆会随聊天发给 DeepSeek，可输入「暂停记忆」。")
 
     while True:
         try:
-            message = input("你：").strip()
+            message = ask("你：").strip()
         except (EOFError, KeyboardInterrupt):
             break
         if not message or handle_chat_command(HISTORY_FILE, book, message):
@@ -81,18 +83,18 @@ def chat(client):
             continue
 
         if message == "再见":
-            print("汐月：再见啦！")
+            say("汐月：再见啦！")
             break
 
         elif message == "查看价格":
             show_prices()
 
         elif message == "更新价格":
-            print("汐月：正在核对 DeepSeek 官方价格……")
+            say("汐月：正在核对 DeepSeek 官方价格……")
             if refresh_prices():
-                print("汐月：价格更新成功。")
+                say("汐月：价格更新成功。")
             else:
-                print("汐月：更新失败，已保留原价格。")
+                say("汐月：更新失败，已保留原价格。")
             show_prices()
 
         elif message in ("查看统计", "查看费用"):
@@ -101,22 +103,22 @@ def chat(client):
         elif message in ("显示用量", "隐藏用量"):
             show_details = message == "显示用量"
             if show_details:
-                print("汐月：本次运行会逐条显示用量和费用，输入「隐藏用量」即可关闭。")
+                say("汐月：本次运行会逐条显示用量和费用，输入「隐藏用量」即可关闭。")
             else:
-                print("汐月：已隐藏用量和费用，仍会在后台统计。")
+                say("汐月：已隐藏用量和费用，仍会在后台统计。")
 
         elif message == "我刚才说了什么":
             last_message = get_last_message(history)
 
             if last_message is None:
-                print("汐月：当前对话还没有你说过的话。")
+                say("汐月：当前对话还没有你说过的话。")
 
             else:
-                print("汐月：你刚才说的是", last_message)
+                say("汐月：你刚才说的是", last_message)
 
         else:
             if client is None:
-                print("汐月：需要先在 .env 配置密钥并重启，才能联网聊天。")
+                say("汐月：需要先在 .env 配置密钥并重启，才能联网聊天。")
                 continue
             memory = load_memory(memory_file)
             temp_history = context(book, memory)
@@ -127,11 +129,11 @@ def chat(client):
                 price_info = get_current_price()
                 reply, usage, suggestions = generate_reply(client, temp_history, memory)
                 if not reply:
-                    print("汐月：这次没有收到完整回复，未保存对话或记忆。")
+                    say("汐月：这次没有收到完整回复，未保存对话或记忆。")
                     if usage is not None:
                         record_usage(usage, price_info, show_details=show_details)
                     continue
-                print("汐月：", reply)
+                say("汐月：", reply)
                 start = max(book["next_pos"], memory["start"]) if memory else book["next_pos"]
                 saved = append_turn(HISTORY_FILE, book, message, reply, start)
                 record_usage(usage, price_info, show_details=show_details)
@@ -139,27 +141,27 @@ def chat(client):
                     save_suggestions(memory_file, memory, message, suggestions, start)
 
             except APITimeoutError:
-                print("汐月：等得有点久了，我们再试一次吧。")
+                say("汐月：等得有点久了，我们再试一次吧。")
 
             except APIConnectionError:
-                print("汐月：网络好像出了点问题，请稍后再试。")
+                say("汐月：网络好像出了点问题，请稍后再试。")
 
             except APIStatusError as error:
 
                 if error.status_code == 401:
-                    print("汐月：API密钥好像有问题，请检查一下。")
+                    say("汐月：API密钥好像有问题，请检查一下。")
 
                 elif error.status_code == 402:
-                    print("汐月：账户余额不足啦，请及时充值。")
+                    say("汐月：账户余额不足啦，请及时充值。")
 
                 elif error.status_code == 429:
-                    print("汐月：消息发送得太快啦，稍等一下吧。")
+                    say("汐月：消息发送得太快啦，稍等一下吧。")
 
                 elif 500 <= error.status_code < 600:
-                    print("汐月：服务器好像出了点问题，稍后再试吧。")
+                    say("汐月：服务器好像出了点问题，稍后再试吧。")
 
                 else:
-                    print("汐月：发生了未知错误，错误码为", error.status_code)
+                    say("汐月：发生了未知错误，错误码为", error.status_code)
 
 
 def main():

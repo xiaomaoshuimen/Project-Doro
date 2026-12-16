@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from interaction import say
+
 ROOT = Path(__file__).resolve().parent
 MODEL = "deepseek-flash"
 BEIJING = timezone(timedelta(hours=8))
@@ -110,11 +112,11 @@ def get_current_price(now=None):
 
 def show_prices():
     rates, period, last, note = get_current_price()
-    print(f"汐月：{MODEL} · {period}时段（北京时间）")
+    say(f"汐月：{MODEL} · {period}时段（北京时间）")
     if rates:
-        print(f"  每百万 Token（元）  命中 {rates['cache_hit']:g}  "
+        say(f"  每百万 Token（元）  命中 {rates['cache_hit']:g}  "
               f"未命中 {rates['cache_miss']:g}  输出 {rates['output']:g}")
     if last:
-        print(f"  上次同步 {last:%Y-%m-%d %H:%M}（北京）")
+        say(f"  上次同步 {last:%Y-%m-%d %H:%M}（北京）")
     if note:
-        print("  " + note)
+        say("  " + note)

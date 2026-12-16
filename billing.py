@@ -2,6 +2,7 @@
 import json
 from decimal import Decimal, InvalidOperation
 
+from interaction import say
 from pricing import ROOT, save_json
 
 STATS_FILE = ROOT / "usage_stats.json"
@@ -69,17 +70,17 @@ def show_usage(usage, cost, price_info):
     """只在用户开启逐条显示时输出本次用量。"""
     rates, period, _, note = price_info
     if usage is None:
-        print("  本次缺少用量数据，无法估算费用。")
+        say("  本次缺少用量数据，无法估算费用。")
         return
 
     total = usage.prompt_tokens + usage.completion_tokens
-    print(f"  Token  输入 {usage.prompt_tokens}  输出 {usage.completion_tokens}  合计 {total}")
+    say(f"  Token  输入 {usage.prompt_tokens}  输出 {usage.completion_tokens}  合计 {total}")
     if cost is not None:
-        print(f"  本次预估 {money(cost)}（{period}时段）")
+        say(f"  本次预估 {money(cost)}（{period}时段）")
     elif rates:
-        print("  缓存用量不完整，本次只统计 Token。")
+        say("  缓存用量不完整，本次只统计 Token。")
     if note:
-        print("  " + note)
+        say("  " + note)
 
 
 def record_usage(usage, price_info, *, show_details=False):
@@ -106,18 +107,18 @@ def record_usage(usage, price_info, *, show_details=False):
             stats["cost"] = str(Decimal(stats["cost"]) + cost)
         save_json(STATS_FILE, stats)
     except (OSError, ValueError, InvalidOperation):
-        print("  本次统计未保存，请检查 usage_stats.json 和文件权限。")
+        say("  本次统计未保存，请检查 usage_stats.json 和文件权限。")
 
 
 def show_stats():
     try:
         stats = load_stats()
     except (OSError, ValueError, InvalidOperation):
-        print("汐月：无法读取 usage_stats.json，已保留原文件。")
+        say("汐月：无法读取 usage_stats.json，已保留原文件。")
         return
     total = stats["input"] + stats["output"]
-    print(f"汐月：本机累计 {stats['rounds']} 次模型响应")
-    print(f"  Token  输入 {stats['input']}  输出 {stats['output']}  合计 {total}")
-    print(f"  累计预估 {money(Decimal(stats['cost']))}（以平台账单为准）")
+    say(f"汐月：本机累计 {stats['rounds']} 次模型响应")
+    say(f"  Token  输入 {stats['input']}  输出 {stats['output']}  合计 {total}")
+    say(f"  累计预估 {money(Decimal(stats['cost']))}（以平台账单为准）")
     if stats["unpriced"]:
-        print(f"  另有 {stats['unpriced']} 轮未纳入估算，其中 {stats['missing_usage']} 轮缺少用量。")
+        say(f"  另有 {stats['unpriced']} 轮未纳入估算，其中 {stats['missing_usage']} 轮缺少用量。")

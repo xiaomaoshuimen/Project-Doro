@@ -182,7 +182,7 @@ class TestConversations(unittest.TestCase):
 
     def test_memory_cutoff_valid_across_switch_and_delete(self):
         self.legacy()
-        self.chat("新建对话 二", "记住 我喜欢茶", "早先的内容", "忘记 1", "切换对话 1",
+        self.chat("新建对话 二", "记住 我喜欢茶", "早先的内容", "忘记 1", "确认删除", "切换对话 1",
                   "删除最近 1 轮", "确认删除", "新的内容", "再问一次")
         sent = str(self.create.call_args.kwargs["messages"])
         self.assertIn("新的内容", sent)
