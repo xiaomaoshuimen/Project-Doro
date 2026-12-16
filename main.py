@@ -1,14 +1,41 @@
 import json
+from dotenv import dotenv_values
+from openai import OpenAI
+config = dotenv_values(".env")
 
-def generate_reply(message):
-    if "今天" in message and "不开心" in message:
-        return "怎么啦，愿意和我说说吗？"
+api_key = config.get("DEEPSEEK_API_KEY")
 
-    elif "今天" in message and "开心" in message:
-        return "是什么事情让你这么开心呀？"
+if not api_key:
+    print("没有读取到API密钥，请检查.env文件。")
+    raise SystemExit
 
-    else:
-        return "我在听呢，你继续说。"
+client = OpenAI(
+    api_key=api_key,
+    base_url="https://api.deepseek.com"
+)
+
+def generate_reply(history):
+
+    personality = [
+        {
+            "role": "system",
+            "content": "你叫汐月，是一个活泼、可爱、善解人意的虚拟伙伴。"
+        }
+    ]
+
+    recent_history = history[-20:]
+
+    messages = personality + recent_history
+
+    response = client.chat.completions.create(
+        model="deepseek-flash",
+        messages=messages,
+        extra_body={"thinking": {"type": "disabled"}}
+    )
+
+    reply = response.choices[0].message.content
+
+    return reply
 
 def save_history(history):
     result = json.dumps(history, ensure_ascii=False, indent=4)
@@ -78,8 +105,9 @@ def main():
             show_history(history)
 
 
+
         else:
-            reply = generate_reply(message)
+            reply = generate_reply(history)
             add_message(history, "assistant", reply)
             print("汐月：", reply)
             save_history(history)
