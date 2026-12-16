@@ -1,6 +1,6 @@
 import json
 from dotenv import dotenv_values
-from openai import OpenAI
+from openai import OpenAI, APIConnectionError, APITimeoutError, APIStatusError
 config = dotenv_values(".env")
 
 api_key = config.get("DEEPSEEK_API_KEY")
@@ -11,7 +11,9 @@ if not api_key:
 
 client = OpenAI(
     api_key=api_key,
-    base_url="https://api.deepseek.com"
+    base_url="https://api.deepseek.com",
+    timeout=15.0,
+    max_retries=1
 )
 
 def generate_reply(history):
@@ -79,14 +81,10 @@ def add_message(history, role, content):
 def main():
     history = load_history()
 
-    commands = ["查看聊天记录", "我刚才说了什么", "再见"]
-
     print("你好呀，我是汐月，很高兴认识你！")
 
     while True:
         message = input("你：")
-        if message not in commands:
-            add_message(history, "user", message)
 
         if message == "再见":
             print("汐月：再见啦！")
@@ -106,10 +104,40 @@ def main():
 
 
 
+
         else:
-            reply = generate_reply(history)
-            add_message(history, "assistant", reply)
-            print("汐月：", reply)
-            save_history(history)
+            temp_history = history.copy()
+            add_message(temp_history, "user", message)
+
+            try:
+                reply = generate_reply(temp_history)
+                add_message(history, "user", message)
+                add_message(history, "assistant", reply)
+                print("汐月：", reply)
+                save_history(history)
+
+            except APITimeoutError:
+                print("汐月：等得有点久了，我们再试一次吧。")
+
+            except APIConnectionError:
+                print("汐月：网络好像出了点问题，请稍后再试。")
+
+            except APIStatusError as error:
+
+                if error.status_code == 401:
+                    print("汐月：API密钥好像有问题，请检查一下。")
+
+                elif error.status_code == 402:
+                    print("汐月：账户余额不足啦，请及时充值。")
+
+                elif error.status_code == 429:
+                    print("汐月：消息发送得太快啦，稍等一下吧。")
+
+                elif 500 <= error.status_code < 600:
+                    print("汐月：服务器好像出了点问题，稍后再试吧。")
+
+                else:
+                    print("汐月：发生了未知错误，错误码为", error.status_code)
+
 
 main()
