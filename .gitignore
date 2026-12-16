@@ -22,3 +22,8 @@ test.txt
 # API 密钥与环境变量
 .env
 .env.*
+
+# 本地价格缓存和累计用量
+prices_cache.json
+usage_stats.json
+.xiyue-*.tmp

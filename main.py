@@ -1,23 +1,30 @@
 import json
 from dotenv import dotenv_values
 from openai import OpenAI, APIConnectionError, APITimeoutError, APIStatusError
-config = dotenv_values(".env")
 
-api_key = config.get("DEEPSEEK_API_KEY")
+from billing import record_usage, show_stats
+from price_update import refresh_prices, start_auto_update
+from pricing import MODEL, ROOT, get_current_price, save_json, show_prices
 
-if not api_key:
-    print("没有读取到API密钥，请检查.env文件。")
-    raise SystemExit
+HISTORY_FILE = ROOT / "history.json"
 
-client = OpenAI(
-    api_key=api_key,
-    base_url="https://api.deepseek.com",
-    timeout=15.0,
-    max_retries=1
-)
 
-def generate_reply(history):
+def create_client():
+    config = dotenv_values(ROOT / ".env")
+    api_key = config.get("DEEPSEEK_API_KEY")
+    if not api_key:
+        print("没有读取到API密钥，请检查.env文件。")
+        raise SystemExit
 
+    return OpenAI(
+        api_key=api_key,
+        base_url="https://api.deepseek.com",
+        timeout=15.0,
+        max_retries=1
+    )
+
+
+def generate_reply(client, history):
     personality = [
         {
             "role": "system",
@@ -30,30 +37,31 @@ def generate_reply(history):
     messages = personality + recent_history
 
     response = client.chat.completions.create(
-        model="deepseek-flash",
+        model=MODEL,
         messages=messages,
         extra_body={"thinking": {"type": "disabled"}}
     )
 
     reply = response.choices[0].message.content
+    usage = response.usage
 
-    return reply
+    return reply, usage
+
 
 def save_history(history):
-    result = json.dumps(history, ensure_ascii=False, indent=4)
+    save_json(HISTORY_FILE, history)
 
-    with open("history.json", "w", encoding="utf-8") as f:
-        f.write(result)
 
 def load_history():
     try:
-        with open("history.json", "r", encoding="utf-8") as f:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
             content = f.read()
 
         return json.loads(content)
 
     except FileNotFoundError:
         return []
+
 
 def show_history(history):
     print("汐月：以下是我们的聊天记录。")
@@ -64,11 +72,13 @@ def show_history(history):
         else:
             print("汐月：", record["content"])
 
+
 def get_last_message(history):
     if len(history) >= 2:
         return history[-2]["content"]
     else:
         return None
+
 
 def add_message(history, role, content):
     record = {
@@ -78,10 +88,12 @@ def add_message(history, role, content):
 
     history.append(record)
 
-def main():
+
+def chat(client):
     history = load_history()
 
     print("你好呀，我是汐月，很高兴认识你！")
+    print("  本地指令：查看价格 / 更新价格 / 查看统计 / 查看聊天记录 / 我刚才说了什么 / 再见")
 
     while True:
         message = input("你：")
@@ -89,6 +101,20 @@ def main():
         if message == "再见":
             print("汐月：再见啦！")
             break
+
+        elif message == "查看价格":
+            show_prices()
+
+        elif message == "更新价格":
+            print("汐月：正在核对 DeepSeek 官方价格……")
+            if refresh_prices():
+                print("汐月：价格更新成功。")
+            else:
+                print("汐月：更新失败，已保留原价格。")
+            show_prices()
+
+        elif message in ("查看统计", "查看费用"):
+            show_stats()
 
         elif message == "我刚才说了什么":
             last_message = get_last_message(history)
@@ -102,19 +128,23 @@ def main():
         elif message == "查看聊天记录":
             show_history(history)
 
-
-
-
         else:
             temp_history = history.copy()
             add_message(temp_history, "user", message)
 
             try:
-                reply = generate_reply(temp_history)
+                # 使用发送请求时的价格，避免等待回复时跨越计价时段。
+                price_info = get_current_price()
+                reply, usage = generate_reply(client, temp_history)
                 add_message(history, "user", message)
                 add_message(history, "assistant", reply)
                 print("汐月：", reply)
-                save_history(history)
+
+                try:
+                    save_history(history)
+                except OSError:
+                    print("  聊天记录暂未写入磁盘，请检查文件权限或磁盘空间。")
+                record_usage(usage, price_info)
 
             except APITimeoutError:
                 print("汐月：等得有点久了，我们再试一次吧。")
@@ -140,4 +170,15 @@ def main():
                     print("汐月：发生了未知错误，错误码为", error.status_code)
 
 
-main()
+def main():
+    client = create_client()
+    stop = start_auto_update()
+    try:
+        chat(client)
+    finally:
+        stop.set()
+        client.close()
+
+
+if __name__ == "__main__":
+    main()

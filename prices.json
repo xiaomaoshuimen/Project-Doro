@@ -1,0 +1,15 @@
+{
+    "deepseek-flash": {
+        "peak": {
+            "cache_hit": 0.04,
+            "cache_miss": 2,
+            "output": 8
+        },
+        "off_peak": {
+            "cache_hit": 0.02,
+            "cache_miss": 1,
+            "output": 4
+        }
+    },
+    "last_updated": null
+}
