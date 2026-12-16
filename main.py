@@ -1,7 +1,10 @@
-import json
 from dotenv import dotenv_values
 from openai import OpenAI, APIConnectionError, APITimeoutError, APIStatusError
 
+from chat_commands import handle_chat_command, label
+from conversations import append_turn, context, current, get_last_message, load_book, messages
+from memory import handle_command, load_memory, save_suggestions
+from memory_prompt import build_request, unpack_reply
 from billing import record_usage, show_stats
 from price_update import refresh_prices, start_auto_update
 from pricing import MODEL, ROOT, get_current_price, save_json, show_prices
@@ -13,8 +16,8 @@ def create_client():
     config = dotenv_values(ROOT / ".env")
     api_key = config.get("DEEPSEEK_API_KEY")
     if not api_key:
-        print("没有读取到API密钥，请检查.env文件。")
-        raise SystemExit
+        print("没有读取到 API 密钥，仍可使用本地指令。")
+        return None
 
     return OpenAI(
         api_key=api_key,
@@ -24,60 +27,22 @@ def create_client():
     )
 
 
-def generate_reply(client, history):
-    personality = [
-        {
-            "role": "system",
-            "content": "你叫汐月，是一个活泼、可爱、善解人意的虚拟伙伴。"
-        }
-    ]
-
-    recent_history = history[-20:]
-
-    messages = personality + recent_history
-
+def generate_reply(client, history, memory):
+    messages, extract = build_request(history, memory)
     response = client.chat.completions.create(
         model=MODEL,
         messages=messages,
-        extra_body={"thinking": {"type": "disabled"}}
+        extra_body={"thinking": {"type": "disabled"}},
     )
 
-    reply = response.choices[0].message.content
-    usage = response.usage
-
-    return reply, usage
-
-
-def save_history(history):
-    save_json(HISTORY_FILE, history)
+    raw = response.choices[0].message.content if response.choices else None
+    reply, suggestions = unpack_reply(raw, extract)
+    return reply, response.usage, suggestions
 
 
 def load_history():
-    try:
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        return json.loads(content)
-
-    except FileNotFoundError:
-        return []
-
-
-def show_history(history):
-    print("汐月：以下是我们的聊天记录。")
-
-    for record in history:
-        if record["role"] == "user":
-            print("你：", record["content"])
-        else:
-            print("汐月：", record["content"])
-
-
-def get_last_message(history):
-    if len(history) >= 2:
-        return history[-2]["content"]
-    else:
-        return None
+    """取当前对话的所有可见消息，供本地查询与测试。"""
+    return messages(load_book(HISTORY_FILE))
 
 
 def add_message(history, role, content):
@@ -90,13 +55,30 @@ def add_message(history, role, content):
 
 
 def chat(client):
-    history = load_history()
+    try:
+        book = load_book(HISTORY_FILE)
+    except (OSError, ValueError):
+        print("汐月：无法读取 history.json，原文件已保留。请检查文件格式和权限后再运行。")
+        return
+    show_details = False
+    memory_file = HISTORY_FILE.with_name("memories.json")
 
     print("你好呀，我是汐月，很高兴认识你！")
-    print("  本地指令：查看价格 / 更新价格 / 查看统计 / 查看聊天记录 / 我刚才说了什么 / 再见")
+    print(f"  当前对话 {label(current(book))} · 新建对话 / 对话列表 / 查看聊天记录 / 对话帮助")
+    print("  本地指令：查看价格 / 更新价格 / 查看统计 / 我刚才说了什么 / 再见")
+
+    print("  长期记忆：记住 … / 查看记忆 / 记忆帮助。相关记忆会随聊天发给 DeepSeek，可输入「暂停记忆」。")
 
     while True:
-        message = input("你：")
+        try:
+            message = input("你：").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not message or handle_chat_command(HISTORY_FILE, book, message):
+            continue
+        history = messages(book)
+        if handle_command(memory_file, message, history, book["next_pos"]):
+            continue
 
         if message == "再见":
             print("汐月：再见啦！")
@@ -116,35 +98,45 @@ def chat(client):
         elif message in ("查看统计", "查看费用"):
             show_stats()
 
+        elif message in ("显示用量", "隐藏用量"):
+            show_details = message == "显示用量"
+            if show_details:
+                print("汐月：本次运行会逐条显示用量和费用，输入「隐藏用量」即可关闭。")
+            else:
+                print("汐月：已隐藏用量和费用，仍会在后台统计。")
+
         elif message == "我刚才说了什么":
             last_message = get_last_message(history)
 
             if last_message is None:
-                print("汐月：这是你和我说的第一句话呀！")
+                print("汐月：当前对话还没有你说过的话。")
 
             else:
                 print("汐月：你刚才说的是", last_message)
 
-        elif message == "查看聊天记录":
-            show_history(history)
-
         else:
-            temp_history = history.copy()
+            if client is None:
+                print("汐月：需要先在 .env 配置密钥并重启，才能联网聊天。")
+                continue
+            memory = load_memory(memory_file)
+            temp_history = context(book, memory)
             add_message(temp_history, "user", message)
 
             try:
                 # 使用发送请求时的价格，避免等待回复时跨越计价时段。
                 price_info = get_current_price()
-                reply, usage = generate_reply(client, temp_history)
-                add_message(history, "user", message)
-                add_message(history, "assistant", reply)
+                reply, usage, suggestions = generate_reply(client, temp_history, memory)
+                if not reply:
+                    print("汐月：这次没有收到完整回复，未保存对话或记忆。")
+                    if usage is not None:
+                        record_usage(usage, price_info, show_details=show_details)
+                    continue
                 print("汐月：", reply)
-
-                try:
-                    save_history(history)
-                except OSError:
-                    print("  聊天记录暂未写入磁盘，请检查文件权限或磁盘空间。")
-                record_usage(usage, price_info)
+                start = max(book["next_pos"], memory["start"]) if memory else book["next_pos"]
+                saved = append_turn(HISTORY_FILE, book, message, reply, start)
+                record_usage(usage, price_info, show_details=show_details)
+                if saved:
+                    save_suggestions(memory_file, memory, message, suggestions, start)
 
             except APITimeoutError:
                 print("汐月：等得有点久了，我们再试一次吧。")
@@ -177,7 +169,8 @@ def main():
         chat(client)
     finally:
         stop.set()
-        client.close()
+        if client is not None:
+            client.close()
 
 
 if __name__ == "__main__":

@@ -65,23 +65,32 @@ def load_stats():
     return data
 
 
-def record_usage(usage, price_info):
+def show_usage(usage, cost, price_info):
+    """只在用户开启逐条显示时输出本次用量。"""
     rates, period, _, note = price_info
+    if usage is None:
+        print("  本次缺少用量数据，无法估算费用。")
+        return
+
+    total = usage.prompt_tokens + usage.completion_tokens
+    print(f"  Token  输入 {usage.prompt_tokens}  输出 {usage.completion_tokens}  合计 {total}")
+    if cost is not None:
+        print(f"  本次预估 {money(cost)}（{period}时段）")
+    elif rates:
+        print("  缓存用量不完整，本次只统计 Token。")
+    if note:
+        print("  " + note)
+
+
+def record_usage(usage, price_info, *, show_details=False):
+    """显示开关只影响本轮输出，始终记录累计用量。"""
+    rates = price_info[0]
     has_usage = (is_count(getattr(usage, "prompt_tokens", None))
                  and is_count(getattr(usage, "completion_tokens", None)))
     cost = calculate_cost(usage, rates) if has_usage else None
 
-    if has_usage:
-        total = usage.prompt_tokens + usage.completion_tokens
-        print(f"  Token  输入 {usage.prompt_tokens}  输出 {usage.completion_tokens}  合计 {total}")
-        if cost is not None:
-            print(f"  本次预估 {money(cost)}（{period}时段）")
-        elif rates:
-            print("  缓存用量不完整，本次只统计 Token。")
-        if note:
-            print("  " + note)
-    else:
-        print("  本次缺少用量数据，无法估算费用。")
+    if show_details:
+        show_usage(usage if has_usage else None, cost, price_info)
 
     try:
         stats = load_stats()
@@ -107,7 +116,7 @@ def show_stats():
         print("汐月：无法读取 usage_stats.json，已保留原文件。")
         return
     total = stats["input"] + stats["output"]
-    print(f"汐月：本机累计 {stats['rounds']} 轮成功对话")
+    print(f"汐月：本机累计 {stats['rounds']} 次模型响应")
     print(f"  Token  输入 {stats['input']}  输出 {stats['output']}  合计 {total}")
     print(f"  累计预估 {money(Decimal(stats['cost']))}（以平台账单为准）")
     if stats["unpriced"]:

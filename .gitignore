@@ -11,6 +11,7 @@ __pycache__/
 # 聊天记录与隐私数据
 history*.txt
 history*.json
+memories*.json*
 汐月项目对话记录.*
 
 # 临时测试文件

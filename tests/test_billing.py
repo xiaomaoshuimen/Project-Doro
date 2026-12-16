@@ -139,6 +139,59 @@ class TestBilling(unittest.TestCase):
         self.assertIn("3500", out.getvalue())
         self.assertLess(out.getvalue().index("收到"), out.getvalue().index("3500"))
 
+    def test_quiet_by_default_with_totals_on_demand(self):
+        client = Mock()
+        create = client.chat.completions.create
+        answer = SimpleNamespace(message=SimpleNamespace(content="你好呀"))
+        create.return_value = SimpleNamespace(choices=[answer], usage=usage())
+        out = io.StringIO()
+        with patch("pricing.beijing_now", return_value=self.now), redirect_stdout(out):
+            with patch("builtins.input", side_effect=["你好", "再见"]):
+                main.chat(client)
+        self.assertIn("你好呀", out.getvalue())
+        for text in ("Token", "本次预估", "¥", "本地参考价"):
+            self.assertNotIn(text, out.getvalue())
+        self.assertEqual(Decimal(billing.load_stats()["cost"]), Decimal("0.00804"))
+        for command in ("查看统计", "查看费用"):
+            out = io.StringIO()
+            with redirect_stdout(out), patch("builtins.input", side_effect=[command, "再见"]):
+                main.chat(client)
+            self.assertIn("3500", out.getvalue())
+            self.assertIn("¥0.00804000", out.getvalue())
+        self.assertEqual(create.call_count, 1)
+
+    def test_usage_toggle_and_restart(self):
+        client = Mock()
+        create = client.chat.completions.create
+        answer = SimpleNamespace(message=SimpleNamespace(content="收到"))
+        create.return_value = SimpleNamespace(choices=[answer], usage=usage())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            for turns in (["显示用量", "第一句", "隐藏用量", "第二句", "显示用量", "再见"],
+                          ["第三句", "再见"]):
+                with patch("builtins.input", side_effect=turns):
+                    main.chat(client)
+        self.assertEqual(out.getvalue().count("本次预估"), 1)
+        self.assertEqual(out.getvalue().count("Token  输入"), 1)
+        self.assertEqual(create.call_count, 3)
+        self.assertEqual(len(main.load_history()), 6)
+        self.assertEqual(billing.load_stats()["rounds"], 3)
+
+    def test_quiet_when_usage_missing_or_reply_empty(self):
+        client = Mock()
+        create = client.chat.completions.create
+        answer = SimpleNamespace(message=SimpleNamespace(content="收到"))
+        create.side_effect = [SimpleNamespace(choices=[answer], usage=None),
+                              SimpleNamespace(choices=[], usage=usage())]
+        out = io.StringIO()
+        with redirect_stdout(out), patch("builtins.input", side_effect=["你好", "在吗", "再见"]):
+            main.chat(client)
+        self.assertIn("没有收到完整回复", out.getvalue())
+        for text in ("Token", "本次预估", "缺少用量数据"):
+            self.assertNotIn(text, out.getvalue())
+        stats = billing.load_stats()
+        self.assertEqual((stats["rounds"], stats["missing_usage"], stats["input"]), (2, 1, 3000))
+
     def test_failed_request_no_usage(self):
         client = Mock()
         client.chat.completions.create.side_effect = main.APIConnectionError(request=Mock(headers={}))
