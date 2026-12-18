@@ -34,6 +34,8 @@ EVENTS = {
     "history": ("ERROR", "读取聊天记录失败，已暂停相关操作"),
     "history_save": ("ERROR", "保存聊天记录失败"),
     "memory": ("ERROR", "长期记忆读写失败"),
+    "growth": ("ERROR", "话题或兴趣读写失败，已跳过本次更新"),
+    "emotion": ("ERROR", "情绪记录读写失败，保留原文件"),
     "client": ("ERROR", "模型客户端初始化失败"),
     "close": ("WARNING", "关闭客户端失败"),
     "request": ("ERROR", "模型请求失败"),

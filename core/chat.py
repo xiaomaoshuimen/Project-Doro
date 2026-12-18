@@ -1,16 +1,23 @@
 """Doro 的聊天主流程。桌宠和命令行都从 chat() 进入。"""
 import time
+from copy import deepcopy
+from dataclasses import dataclass
 from contextlib import contextmanager
 from datetime import timedelta
+from pathlib import Path
 
 from openai import APIConnectionError, APIStatusError
 
 from services.billing import record_usage
-from memory.conversations import append_turn, context, current, load_book, messages
+from memory import lifecycle
+from memory.conversations import append_turn, commit, current, flatten, load_book, messages, recent_turns
+from character import emotions, growth
 from character.identity import NAME
 from core.initiative import latest_turn
-from core.interaction import ask, say
+from core.interaction import ask, say, deliver, reply_parts
+from core.turns import confirmed_text, control, is_local, is_query
 from core.commands import handle_local_command, set_usage_display, show_welcome
+from memory.prompt import Reaction
 from memory.long_term import load_memory, save_suggestions
 from core.model import Connection, close_client, create_client, generate_reply, open_client
 from time_system.network_clock import beijing_now
@@ -56,6 +63,7 @@ def chat(client, *, show_help=True, online_time=False, greeting=None, on_connect
 def chat_loop(link, book, session, show_help, greeting=None):
     """读一条消息，先处理本地指令，剩下的交给模型。"""
     show_details = False
+    paused = None
     if show_help and book is not None:
         show_welcome(book)
 
@@ -66,6 +74,9 @@ def chat_loop(link, book, session, show_help, greeting=None):
             break
 
         if not message:
+            continue
+        if "\n" in message and is_local(message):
+            say("请把指令单独发送，这几行没有发给模型。")
             continue
         if message == "再见":
             say(f"{NAME}：再见啦！")
@@ -80,14 +91,34 @@ def chat_loop(link, book, session, show_help, greeting=None):
             diagnostics.record("history", error)
             target = None
         try:
+            action = control(message)
+            if action == "resume":
+                waiting, paused = paused, None
+                if (waiting and time.monotonic() < waiting.expires and waiting.target == target
+                        and load_book(target) == book):
+                    paused = present(waiting, link.root, book, session)
+                else:
+                    say("刚才的话已经说完啦。")
+                continue
+            if action in ("drop", "pause"):
+                if action == "drop":
+                    if target is not None and (paused is None or paused.shown):
+                        close_latest(target, book, link.root)
+                    paused = None
+                continue
+            # 新一轮聊天或管理操作都不继承旧草稿，尤其不能在切换或删除后续说。
+            if not is_query(message):
+                paused = None
             if message == "重新连接":
                 link.reconnect()
             elif handle_local_command(message, book if target else None, session, link.root, target):
                 continue
             elif target is None:
                 say(f"{NAME}：当前聊天记录不可用，请检查保存目录和 history.json。本次没有发送或写入。")
+            elif is_local(message):
+                say("请检查指令格式，本次没有发送给模型。")
             elif link.explain():
-                reply_to_message(link, book, session, message, show_details, greeting, target)
+                paused = reply_to_message(link, book, session, message, show_details, greeting, target)
         except (EOFError, KeyboardInterrupt):
             break
         except Exception as error:
@@ -104,15 +135,22 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
     model = settings["model"]
     memory_file = link.root / storage.MEMORIES
     memory = load_memory(memory_file)
-    history, previous = prepare_context(book, memory, message, greeting, model["context_turns"])
 
     # 用发送时的价格，避免等待期间跨越计价时段。
+    now = beijing_now()
+    mood = emotions.load_mood(link.root, now)
+    profile = growth.load(link.root) if memory and memory["mode"] != "暂停" else None
+    rows = recent_turns(book, memory, model["context_turns"])
+    history, previous = prepare_context(book, memory, rows, message, greeting, now, profile)
+    focus = growth.assess(profile, confirmed_text(message), now, history)
+    prompt_memory = lifecycle.relevant_memory(memory, message, profile)
+    cue = lifecycle.cue(message) or focus.cue
     price_info = get_current_price(model=model["name"])
     sent = time.monotonic()
     try:
-        reply, usage, suggestions = generate_reply(
-            client, history, memory, previous=previous, first=session.first_meeting,
-            session=session, settings=settings
+        reply, usage, suggestions, reaction, *hints = generate_reply(
+            client, history, prompt_memory, previous=previous, first=session.first_meeting,
+            session=session, settings=settings, mood=mood, focus=cue
         )
     except (APIConnectionError, APIStatusError) as error:
         diagnostics.record("request", error)
@@ -128,30 +166,119 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
         return
 
     diagnostics.record("reply")
-    say(f"{NAME}：", reply)
-    start = max(book["next_pos"], memory["start"]) if memory else book["next_pos"]
+    # 已完成的请求即使被打断，也只记一次用量。续说不重新调用模型。
+    record_usage(usage, price_info, show_details=show_details)
+    cleaned = lifecycle.clean_greeting(reply, message)
+    if cleaned != reply:
+        reply, reaction, suggestions = cleaned, None, []
+    # 只有本地计算看得见被筛掉的上一轮，才能正确理解「别再聊这个了」里的「这个」。
+    local = history
+    if rows and lifecycle.signal(message) == "封存":
+        local = flatten(rows[-1:]) + [history[-1]]
+    before = lifecycle.reviewed(rows)[-1][1] if rows else None
+    pos = max(book["next_pos"], memory["start"]) if memory else book["next_pos"]
+    topic = lifecycle.classify(message, pos, now, before, hints[0] if hints else None)
+    turn = PendingTurn(target, local, reply, reply_parts(reply), memory, suggestions,
+                       mood, reaction, profile, focus.importance, sent, received, topic)
+    return present(turn, link.root, book, session)
+
+
+@dataclass
+class PendingTurn:
+    """只在内存中短暂保留。shown 之前的气泡已经显示，不会重复发送。"""
+    target: Path
+    history: list
+    reply: str
+    parts: list
+    memory: dict | None
+    suggestions: list | None
+    mood: dict | None
+    reaction: Reaction | None
+    profile: dict | None
+    importance: float
+    sent: float
+    received: float
+    topic: lifecycle.Topic
+    shown: int = 0
+    expires: float = 0
+
+
+def present(turn, root, book, session):
+    count, pause = deliver(turn.parts[turn.shown:], growth.energy(turn.mood), turn.importance)
+    first = turn.shown == 0
+    turn.shown += count
+    turn.expires = time.monotonic() + 300
+    if count == 0:
+        return turn if pause else None
+
+    complete = turn.shown == len(turn.parts)
+    visible = turn.reply if complete else "\n".join(turn.parts[:turn.shown])
+    message = turn.history[-1]["content"]
+    note = turn.topic.note()
+    if not complete and note["state"] == "活跃":
+        note["state"] = "暂停" if pause else "结束"
+    start = max(book["next_pos"], turn.memory["start"]) if turn.memory else book["next_pos"]
     try:
-        if active_path(link.root) != target:
+        if active_path(root) != turn.target:
             raise ValueError("本轮聊天期间保存位置发生变化")
-        saved, replied_at = save_exchange(target, book, message, reply, start, received - sent)
+        if first:
+            saved, replied_at = save_exchange(turn.target, book, message, visible, start,
+                                              time.monotonic() - turn.sent, note)
+        else:
+            updated = deepcopy(book)
+            last = current(updated)["turns"][-1]
+            start = last["pos"]
+            replied_at = beijing_now()
+            last.update(assistant=visible, topic=note, replied_at=replied_at.isoformat(timespec="seconds"))
+            saved = commit(turn.target, book, updated)
     except (ValueError, OSError) as error:
         diagnostics.record("history_save", error)
         say(f"{NAME}：保存位置不可用或已更改，本轮对话未保存。")
-        saved = False
-    record_usage(usage, price_info, show_details=show_details)
-    if saved:
-        session.record_chat(sent, received, replied_at)
-        save_suggestions(memory_file, memory, message, suggestions, start)
+        return None
+    if not saved:
+        return None
+    if first:
+        session.record_chat(turn.sent, turn.received, replied_at)
+    if not complete:
+        return turn if pause else None
+
+    # 完整送达后再提交附加信息，避免根据未说出口的内容改变记忆和心情。
+    if turn.suggestions is None:  # 模型输出截断，只保留读到的文字。
+        return None
+    if turn.mood is not None and turn.reaction is not None:
+        emotions.record_event(root, replied_at, turn.reaction.changes, praised=turn.reaction.praised)
+    text = confirmed_text(message)
+    state = lifecycle.signal(text)
+    # 一次测试不进入长期记忆。结束普通话题仍可保留用户明确分享的事实。
+    if not (state == "结束" and "测试" in text) and state != "封存":
+        save_suggestions(root / storage.MEMORIES, turn.memory, text, turn.suggestions, start)
+    if state not in ("结束", "暂停"):
+        growth.learn(root, turn.profile, turn.history, replied_at, turn.reaction)
+    return None
 
 
-def prepare_context(book, memory, message, greeting=None, turns=None):
-    """准备临时消息和上一轮时间，不改本地聊天记录。"""
-    history = context(book, memory, turns)
-    # 用户可能在回答刚才的主动问候。只接回当前一轮已送达的那一句。
+def close_latest(target, book, root):
+    """单独的「算了」是本地控制。只更新已有轮次标记，不补写对话、刷新时间或产生用量。"""
+    memory = load_memory(root / storage.MEMORIES)
+    rows = recent_turns(book, memory)
+    if not rows or rows[-1] is not current(book)["turns"][-1]:
+        return
+    topic = lifecycle.reviewed(rows)[-1][1]
+    if topic.state not in ("封存", "结束"):
+        updated = deepcopy(book)
+        current(updated)["turns"][-1]["topic"] = dict(topic.note(), state="结束")
+        commit(target, book, updated)
+
+
+def prepare_context(book, memory, rows, message, greeting, now, profile):
+    """筛掉过期或已翻篇的内容。时间提示始终使用真实的上次聊天时间。"""
+    selected = lifecycle.select(rows, message, now, profile)
+    history = flatten(selected)
     notice = greeting() if greeting else None
-    if notice:
+    if notice and not lifecycle.is_greeting(message) and lifecycle.signal(message) == "活跃":
         turn = latest_turn(book, memory)
-        if turn and turn["pos"] == notice[0]:
+        if (turn and turn["pos"] == notice[0] and not lifecycle.NAG.search(notice[1])
+                and (turn in selected or lifecycle.can_follow(turn, now, profile))):
             add_message(history, "assistant", notice[1])
     add_message(history, "user", message)
 
@@ -161,12 +288,12 @@ def prepare_context(book, memory, message, greeting=None, turns=None):
     return history, previous
 
 
-def save_exchange(target, book, message, reply, start, elapsed):
+def save_exchange(target, book, message, reply, start, elapsed, note):
     """用本轮耗时还原发送时刻，把问题和回复一起保存。"""
     replied_at = beijing_now()
     sent_at = replied_at - timedelta(seconds=elapsed)
     saved = append_turn(target, book, message, reply, start,
-                        sent_at=sent_at, replied_at=replied_at)
+                        sent_at=sent_at, replied_at=replied_at, topic=note)
     return saved, replied_at
 
 

@@ -118,28 +118,33 @@ def get_last_message(history):
     return None
 
 
-def context(book, memory, turns=None):
-    """只给模型当前会话中的完整问答，避免把不相干的两条误配成一轮。"""
+def recent_turns(book, memory, turns=None):
+    """先按会话、遗忘边界及轮数取完整问答，话题筛选不能越过这些边界。"""
     if memory is None:
         return []
-    history = []
     if turns is None:
         from services.config import DEFAULTS
         turns = DEFAULTS["model"]["context_turns"]
-    for turn in current(book)["turns"][-turns:]:
-        if turn["pos"] < memory["start"] or not all(role in turn for role in ROLES):
-            continue
-        for role in ROLES:
-            history.append({"role": role, "content": turn[role]})
-    return history
+    return [turn for turn in current(book)["turns"][-turns:]
+            if turn["pos"] >= memory["start"] and all(role in turn for role in ROLES)]
 
 
-def append_turn(path, book, message, reply, pos, *, sent_at, replied_at):
+def flatten(rows):
+    return [{"role": role, "content": turn[role]} for turn in rows for role in ROLES]
+
+
+def context(book, memory, turns=None):
+    return flatten(recent_turns(book, memory, turns))
+
+
+def append_turn(path, book, message, reply, pos, *, sent_at, replied_at, topic=None):
     # pos 是跨会话的累计位置，删消息不回退。忘记长期记忆后，旧对话也不会把它带回来。
     updated = deepcopy(book)
     updated["next_pos"] = pos + 2
     turn = {"pos": pos, "user": message, "assistant": reply,
             "sent_at": sent_at.isoformat(timespec="seconds"),
             "replied_at": replied_at.isoformat(timespec="seconds")}
+    if topic is not None:
+        turn["topic"] = topic
     current(updated)["turns"].append(turn)
     return commit(path, book, updated)

@@ -12,6 +12,8 @@ __pycache__/
 history*.txt
 history*.json
 memories*.json*
+emotions*.json*
+growth*.json*
 *项目对话记录.*
 
 # 临时测试文件

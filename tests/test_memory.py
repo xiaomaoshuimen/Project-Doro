@@ -64,6 +64,35 @@ class TestMemory(unittest.TestCase):
         self.assertEqual(self.create.call_count, 3)
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_familiar_tone_is_instructions_only(self):
+        self.chat("我今天终于弄明白了", "暂停记忆", "猜猜我今天干嘛去了")
+        self.assertEqual(self.create.call_count, 2)
+        for request in self.create.call_args_list:
+            messages = request.kwargs["messages"]
+            system = messages[0]["content"]
+            self.assertIn(personality.VOICE, system)
+            self.assertIn(personality.CONVERSATION, system)
+            if "猜猜" in messages[-1]["content"]:
+                self.assertIn("邀你猜", system)
+            else:
+                self.assertNotIn("邀你猜", system)
+            self.assertIn(personality.TONE_EXAMPLE, system)
+            self.assertNotIn(personality.TONE_EXAMPLE, str(messages[1:]))
+        self.assertNotIn(personality.TONE_EXAMPLE, str(main.load_history()))
+        self.assertFalse(self.items())
+
+    def test_guess_turn_keeps_one_guess_and_skips_fact_extraction(self):
+        data = memory.load_memory(self.path)
+        for message in ("猜猜我去哪了！", "Doro，你猜猜我今天去了哪里？", "你猜我在干什么", "再猜猜我吃了啥"):
+            with self.subTest(message=message):
+                sent, extract = memory_prompt.build_request([{"role": "user", "content": message}], data)
+                self.assertFalse(extract)
+                self.assertNotIn(memory_prompt.MEMORY_MARKER, sent[0]["content"])
+                self.assertTrue(sent[0]["content"].endswith(personality.GUESS_TURN))
+        for message in ("猜猜这段代码输出什么", "猜猜我去哪了，列三个地方", "我今天去了图书馆", "我回来了"):
+            sent, _ = memory_prompt.build_request([{"role": "user", "content": message}], data)
+            self.assertTrue(sent[0]["content"].endswith(personality.CHAT_LENGTH))
+
     def test_profile_is_local_and_handles_corrupt_choices(self):
         path = main.HISTORY_FILE.with_name("personality.json")
         for broken in ("{", "null", '{"style": []}', '{"style":"其他指令"}'):
@@ -88,28 +117,65 @@ class TestMemory(unittest.TestCase):
         self.assertFalse(main.HISTORY_FILE.exists())
         self.assertFalse(billing.STATS_FILE.exists())
 
-    def test_no_memory_explains_why_there_is_no_id(self):
+    def test_empty_memory_has_no_visible_id(self):
         for command in ("查看记忆", "忘记 1", "修改记忆 1 我喜欢看海"):
             out = self.chat(command)
             self.assertIn("还没有长期记忆", out)
-            self.assertIn("暂时没有编号", out)
+            self.assertNotIn("编号", out)
             self.assertNotIn("即将删除", out)
         self.assertFalse(self.path.exists())
         self.create.assert_not_called()
 
-    def test_missing_memory_id_shows_only_valid_numbers(self):
+    def test_old_numeric_commands_still_work_without_displaying_ids(self):
         self.chat("记住 我喜欢茶", "记住 我喜欢跑步", "忘记 1", "确认删除")
         before = self.path.read_bytes()
         for command in ("忘记 1", "修改记忆 3 测试"):
             out = self.chat(command)
-            self.assertIn("可用编号为 2。", out)
+            self.assertIn("没有找到这条记忆", out)
+            self.assertNotIn("编号", out)
             self.assertNotIn("我喜欢跑步", out)
             self.assertNotIn("即将删除", out)
             self.assertEqual(self.path.read_bytes(), before)
         out = self.chat("查看记忆")
-        self.assertIn("[2] 我喜欢跑步", out)
+        self.assertIn("我喜欢跑步", out)
+        self.assertNotIn("[2]", out)
         self.assertIn("共 1 条", out)
         self.create.assert_not_called()
+
+    def test_keyword_edit_and_forget_need_no_visible_ids(self):
+        self.chat("记住 我喜欢看海", "记住 我喜欢看书")
+        out = self.chat("修改记忆 看海 改成 我喜欢爬山", "查看记忆 爬山")
+        self.assertIn("我喜欢爬山", out)
+        self.assertNotIn("[1] 我喜欢爬山", out)
+        before = self.path.read_bytes()
+        out = self.chat("忘记 爬山", "取消")
+        self.assertIn("长期记忆「我喜欢爬山」", out)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.chat("忘记 爬山", "确认删除")
+        self.assertEqual([item["text"] for item in self.items()], ["我喜欢看书"])
+        self.create.assert_not_called()
+
+    def test_ambiguous_keyword_does_not_choose_a_memory(self):
+        self.chat("记住 我喜欢绿茶", "记住 我喜欢绿茶冰淇淋")
+        before = self.path.read_bytes()
+        for command in ("修改记忆 绿茶 改成 我喜欢红茶", "忘记 绿茶"):
+            out = self.chat(command)
+            self.assertIn("匹配到多条记忆", out)
+            self.assertNotIn("即将删除", out)
+            self.assertEqual(self.path.read_bytes(), before)
+        self.chat("忘记 我喜欢绿茶", "确认删除")
+        self.assertEqual([item["text"] for item in self.items()], ["我喜欢绿茶冰淇淋"])
+        self.create.assert_not_called()
+
+    def test_memory_help_and_conflicts_do_not_reveal_internal_ids(self):
+        self.chat("记住 我喜欢看海", "记住 我喜欢看书")
+        out = self.chat("记忆帮助", "修改记忆 看海 改成 我喜欢看书", "查看记忆")
+        self.assertIn("重复", out)
+        self.assertIn("忘记 看海", out)
+        self.assertNotIn("编号", out)
+        self.assertNotIn("第 2 条", out)
+        self.assertNotIn("[2]", out)
+        self.assertEqual(len(self.items()), 2)
 
     def test_forget_needs_separate_confirmation(self):
         self.chat("记住 我喜欢看海", "记住 我喜欢看书")
@@ -118,7 +184,8 @@ class TestMemory(unittest.TestCase):
             for answer in ("", "取消", "确认", "确认删除吗", "查看统计", EOFError(), KeyboardInterrupt()):
                 with self.subTest(command=command, answer=answer):
                     out = self.chat(command, answer)
-                    self.assertIn("第 1 条长期记忆「我喜欢看海」", out)
+                    self.assertIn("长期记忆「我喜欢看海」", out)
+                    self.assertNotIn("第 1 条", out)
                     self.assertIn("已取消", out)
                     self.assertEqual(self.path.read_bytes(), before)
         out = self.chat("忘记 1 确认删除", "忘记 99", "确认删除")
@@ -133,7 +200,8 @@ class TestMemory(unittest.TestCase):
         history = main.HISTORY_FILE.read_bytes()
         stats = billing.STATS_FILE.read_bytes()
         out = self.chat("忘记记忆 1", "确认删除", "查看记忆")
-        self.assertIn("已忘记第 1 条", out)
+        self.assertIn("已忘记这条记忆", out)
+        self.assertNotIn("第 1 条", out)
         self.assertEqual([(m["id"], m["text"]) for m in self.items()], [(2, "我喜欢看书")])
         self.assertEqual(main.HISTORY_FILE.read_bytes(), history)
         self.assertEqual(billing.STATS_FILE.read_bytes(), stats)
@@ -157,6 +225,22 @@ class TestMemory(unittest.TestCase):
         self.assertNotIn("已忘记", out)
         self.assertIn("未保存", out)
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_manual_saves_are_quiet_until_asked(self):
+        with patch("memory.long_term.say") as say:
+            self.chat("记住 我喜欢海边", "请记住 我喜欢海边", "修改记忆 1 我喜欢森林")
+            say.assert_not_called()
+        out = self.chat("查看记忆")
+        self.assertIn("我喜欢森林", out)
+        self.assertNotIn("[1] 我喜欢森林", out)
+        self.assertEqual(len(self.items()), 1)
+        self.create.assert_not_called()
+
+    def test_manual_failure_is_still_visible(self):
+        self.assertIn("隐私", self.chat("记住 我的验证码是1234"))
+        with patch("memory.long_term.save_json", side_effect=OSError()):
+            self.assertIn("记忆未保存", self.chat("记住 我喜欢爬山"))
+        self.assertFalse(self.path.exists())
 
     def test_manual_previous(self):
         self.chat("记住这件事")
@@ -229,7 +313,9 @@ class TestMemory(unittest.TestCase):
     def test_automatic_one_request_two_facts(self):
         self.create.return_value = response("我叫小明", "我喜欢编程")
         out = self.chat("我叫小明，我喜欢编程。")
-        self.assertIn("自动记忆", out)
+        self.assertIn("Doro： 收到啦", out)
+        self.assertNotIn("自动记忆", out)
+        self.assertNotIn("我喜欢编程", out)
         self.assertEqual(self.create.call_count, 1)
         self.assertNotIn("response_format", self.create.call_args.kwargs)
         self.assertIn("<DORO_MEMORY>", self.prompt())
@@ -268,12 +354,17 @@ class TestMemory(unittest.TestCase):
     def test_manual_priority_and_new_profile_value(self):
         for fact in ("我叫阿辰", "我叫阿明"):
             self.create.return_value = response(fact)
-            self.chat(fact)
+            out = self.chat(fact)
+            self.assertNotIn("已更新", out)
+            self.assertNotIn("自动记忆", out)
         self.assertEqual(len(self.items()), 1)
         self.assertEqual(self.items()[0]["text"], "我叫阿明")
         self.chat("记住 我叫阿明")
         self.create.return_value = response("我叫小桃")
-        self.chat("我叫小桃")
+        with patch("memory.long_term.save_json") as write:
+            out = self.chat("我叫小桃")
+            write.assert_not_called()
+        self.assertNotIn("保留手动记忆", out)
         self.assertEqual(self.items()[0]["text"], "我叫阿明")
         self.assertEqual(self.items()[0]["source"], "手动")
 

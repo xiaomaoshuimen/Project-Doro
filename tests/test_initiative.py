@@ -10,7 +10,7 @@ from services import billing, config
 from memory import conversations
 from core import initiative
 from time_system import network_clock
-from character import personality
+from character import emotions, personality
 from time_system.network_clock import BEIJING
 from services.storage import save_json
 
@@ -35,7 +35,8 @@ class InitiativeTests(unittest.TestCase):
         book = conversations.load_book(self.history)
         sent = NOW - timedelta(hours=4)
         conversations.append_turn(self.history, book, "以前的话", "以前的回答", 0, sent_at=sent, replied_at=sent)
-        conversations.append_turn(self.history, book, "最新的话", "最近的回答", 2, sent_at=sent, replied_at=sent)
+        conversations.append_turn(self.history, book, "最新的话，我明天有一场很重要的考试", "最近的回答", 2,
+                                  sent_at=sent, replied_at=sent)
         self.turn = conversations.current(book)["turns"][-1]
 
     def attempt(self):
@@ -49,8 +50,11 @@ class InitiativeTests(unittest.TestCase):
         sent = str(self.create.call_args.kwargs["messages"])
         self.assertNotIn("安静温柔", sent)
         self.assertIn(personality.DEFAULT_STYLE, sent)
+        self.assertIn(personality.VOICE, sent)
+        self.assertNotIn(personality.TONE_EXAMPLE, sent)
         self.assertIn("最新的话", sent)
         self.assertNotIn("以前的话", sent)
+        self.assertNotIn("最近的回答", sent)
         self.assertEqual(initiative.acknowledge(self.root, draft), (2, "想听个笑话吗？"))
         self.assertIsNone(initiative.acknowledge(self.root, draft))
         self.clock.return_value += timedelta(hours=5, minutes=59)
@@ -64,6 +68,71 @@ class InitiativeTests(unittest.TestCase):
         self.assertEqual(self.history.read_bytes(), before)
         self.assertNotIn("最新的话", self.path.read_text(encoding="utf8"))
         self.assertNotIn("笑话", self.path.read_text(encoding="utf8"))
+
+    def test_expired_and_closed_topics_never_reserve_or_request(self):
+        for text, reply in (("猜猜我去哪了！", "我猜是电影院？"),
+                            ("你好呀", "那猜你去哪儿的事还继续不？到底是哪儿呀？"),
+                            ("刚才只是个测试", "还想继续吗？"),
+                            ("这件事已经解决了", "好呀。")):
+            with self.subTest(text=text), patch.object(initiative, "reserve_budget") as budget:
+                book = conversations.load_book(self.history)
+                conversations.current(book)["turns"][-1].update(user=text, assistant=reply)
+                save_json(self.history, book)
+                self.assertIsNone(self.attempt())
+                budget.assert_not_called()
+                self.client.with_options.assert_not_called()
+                self.assertFalse(self.path.exists())
+
+    def test_discard_unsolicited_question_without_refunding_paid_attempt(self):
+        self.answer.content = '{"speak":true,"message":"你还没告诉我上次去了哪里呢？"}'
+        self.assertIsNone(self.attempt())
+        self.assertIsNone(self.attempt())
+        self.create.assert_called_once()
+        self.assertEqual(initiative.read_ledger(self.path)["sent"], 0)
+        self.assertEqual(billing.load_stats()["rounds"], 1)
+
+    def test_recheck_lifecycle_when_draft_arrives(self):
+        with patch.object(initiative.lifecycle, "can_follow", side_effect=[True, False]) as allowed:
+            draft = self.attempt()
+            self.assertIsNotNone(draft)
+            self.assertIsNone(initiative.acknowledge(self.root, draft))
+        self.assertEqual(allowed.call_count, 2)
+        self.create.assert_called_once()
+        self.assertEqual(initiative.read_ledger(self.path)["sent"], 0)
+        self.assertEqual(billing.load_stats()["rounds"], 1)
+
+    def test_edit_same_position_discards_inflight_greeting(self):
+        draft = self.attempt()
+        self.assertIsNotNone(draft)
+        book = conversations.load_book(self.history)
+        conversations.current(book)["turns"][-1]["user"] = "明天有一场重要面试"
+        save_json(self.history, book)
+        self.assertIsNone(initiative.acknowledge(self.root, draft))
+        self.assertEqual(initiative.read_ledger(self.path)["sent"], 0)
+        self.create.assert_called_once()
+
+    def test_proactive_prompt_uses_only_corrected_user_input(self):
+        book = conversations.load_book(self.history)
+        conversations.current(book)["turns"][-1].update(
+            user="想逛动物园\n说错了，明天有一场很重要的考试",
+            assistant="那猜你去哪儿的事还继续不？")
+        save_json(self.history, book)
+        with patch.object(initiative.lifecycle, "can_follow", return_value=True):
+            self.assertIsNotNone(self.attempt())
+        sent = str(self.create.call_args.kwargs["messages"])
+        self.assertIn("考试", sent)
+        self.assertNotIn("动物园", sent)
+        self.assertNotIn("猜你去哪", sent)
+
+    def test_greeting_considers_mood_without_updating_it(self):
+        emotions.record_event(self.root, NOW, {"期待": 20})
+        state = emotions.read_state(self.root, NOW)
+        self.assertIsNotNone(self.attempt())
+        self.create.assert_called_once()
+        system = self.create.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("期待", system)
+        self.assertNotIn("<DORO_EMOTION>", system)
+        self.assertEqual(emotions.read_state(self.root, NOW), state)
 
     def test_silence_still_counts_once(self):
         self.answer.content = '{"speak":false}'

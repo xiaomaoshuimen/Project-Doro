@@ -26,7 +26,7 @@ def confirm_proactive(parent, rules):
     box.setWindowTitle("主动聊天")
     box.setText(f"允许 {NAME} 在后台决定要不要主动找你吗？")
     box.setInformativeText(
-        f"距上次聊天至少 {rules['min_interval_hours']} 小时，才会把当前对话最后一轮的简短片段发送给 DeepSeek。"
+        f"距上次聊天至少 {rules['min_interval_hours']} 小时，才会把上一轮对话的简短片段和 Doro 的心情描述发送给 DeepSeek。"
         f"选择沉默也可能产生费用。每天最多判断 {rules['daily_limit']} 次，"
         f"每日预估预算为 {rules['daily_budget']:.2f} 元。\n\n"
         f"北京时间 {rules['quiet_start']:02d}:00 至 {rules['quiet_end']:02d}:00、"

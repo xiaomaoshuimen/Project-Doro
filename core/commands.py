@@ -2,13 +2,16 @@
 from services import config, diagnostics, storage
 from services.billing import show_stats
 from memory.chat_commands import handle_chat_command, label
-from memory.conversations import current, get_last_message, messages
+from memory import lifecycle
+from memory.conversations import current, get_last_message, messages, recent_turns
+from character import emotions, growth
 from character.identity import NAME
 from core.interaction import say
-from memory.long_term import handle_command as handle_memory_command
-from character.personality import PROFILE_COMMANDS, profile_text
+from memory.long_term import handle_command as handle_memory_command, load_memory
+from character.personality import PROFILE_COMMANDS, profile_text, describe_mood
 from services.price_update import refresh_prices
 from services.pricing import show_prices
+from time_system.network_clock import beijing_now
 from time_system.time_chat import local_answer
 
 
@@ -47,6 +50,18 @@ def show_last_message(book):
         say(f"{NAME}：你刚才说的是", last_message)
 
 
+def show_mood(root, *, details):
+    state = emotions.load_mood(root, beijing_now())
+    if state is None:
+        say(f"{NAME}：暂时无法读取心情，原文件已保留。可以查看「运行诊断」。")
+        return
+    say(f"{NAME}：我现在{describe_mood(state)}。")
+    if details:
+        values = [f"{key} {state[key]:.0f}" for key in emotions.BASELINE]
+        say("  ".join(values[:4]))
+        say("  ".join(values[4:]))
+
+
 def show_settings(root):
     values = config.load_config(root)
     model = values["model"]
@@ -67,10 +82,25 @@ def handle_local_command(message, book, session, root, history_file):
     if message in ("运行诊断", "查看诊断"):
         say(diagnostics.summary(root))
         return True
+    if growth.handle_command(root, message):
+        return True
+    if message in ("查看心情", "查看情绪", "情绪详情"):
+        show_mood(root, details=message == "情绪详情")
+        return True
     if book is None and message not in (
             "查看设置", "查看时间", "时间来源", "同步时间", "校准时间", "查看价格", "更新价格",
             "查看统计", "查看费用", *PROFILE_COMMANDS):
         return False
+    if message == "查看话题状态":
+        memory = load_memory(root / storage.MEMORIES)
+        rows = recent_turns(book, memory)
+        if not rows:
+            say("暂时没有可查看的话题。")
+        else:
+            profile = growth.load(root, create=False) if memory["mode"] != "暂停" else None
+            recent = lifecycle.reviewed(rows)[-1][1]
+            say(f"最近一轮 · {recent.kind} · {recent.status(beijing_now(), profile)}")
+        return True
     before = current(book) if book is not None else None
     if book is not None and handle_chat_command(history_file, book, message):
         if before != current(book):

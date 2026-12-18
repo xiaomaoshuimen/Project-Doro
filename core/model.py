@@ -8,7 +8,7 @@ from dotenv import dotenv_values
 from openai import OpenAI, APITimeoutError, APIConnectionError
 
 from core.interaction import say
-from memory.prompt import build_request, unpack_reply
+from memory.prompt import build_request, topic_enabled, unpack_with_topic
 from services import config, diagnostics
 from services.storage import DATA_DIR, ROOT
 
@@ -31,23 +31,32 @@ def create_client():
 
 
 def generate_reply(client, history, memory, *, previous=None, first=None, session=None,
-                   settings=None):
+                   settings=None, mood=None, focus=""):
     settings = settings or config.load_config(DATA_DIR)
     model = settings["model"]
     # 仅为本次调用调整连接参数，不修改正在供其他线程使用的客户端。
     if any(model[key] != config.DEFAULTS["model"][key] for key in ("timeout", "max_retries")):
         client = client.with_options(timeout=model["timeout"], max_retries=model["max_retries"])
     messages, extract = build_request(history, memory, previous=previous, first=first,
-                                      session=session)
+                                      session=session, mood=mood, focus=focus)
     response = client.chat.completions.create(
         model=model["name"],
         messages=messages,
         extra_body={"thinking": {"type": "disabled"}},
     )
 
-    raw = response.choices[0].message.content if response.choices else None
-    reply, suggestions = unpack_reply(raw, extract)
-    return reply, response.usage, suggestions
+    if not response.choices:
+        return None, response.usage, [], None
+    choice = response.choices[0]
+    reply, suggestions, reaction, state = unpack_with_topic(choice.message.content, extract)
+    # 回复被截断时，保留能读的文字和用量，不根据残缺的回复改变心情或记忆。
+    if getattr(choice, "finish_reason", None) not in (None, "stop"):
+        return reply, response.usage, None, None
+    result = reply, response.usage, suggestions, reaction
+    # 只采纳这次请求主动征求的建议。未开启时仍从正文中剥离附加标记。
+    if state and topic_enabled(history[-1]["content"], memory):
+        return (*result, state)
+    return result
 
 
 def api_error_message(error):

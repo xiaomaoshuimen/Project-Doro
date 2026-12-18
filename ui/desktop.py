@@ -39,6 +39,12 @@ def clamp(point, size, area):
     return QPoint(x, y)
 
 
+def covered_areas(box, obstacles):
+    """按保护顺序计算菜单与各个窗口的重叠面积，优先让前面的窗口保持可见。"""
+    overlaps = [box.intersected(rect) for rect in obstacles]
+    return tuple(rect.width() * rect.height() for rect in overlaps)
+
+
 def menu_position(pet, size, area, click, panel=None):
     """优先避开桌宠和可见聊天窗，再选离右键点击处近的位置。坐标均为屏幕坐标。"""
     gap = 8
@@ -55,11 +61,7 @@ def menu_position(pet, size, area, click, panel=None):
 
     def score(pos):
         menu = QRect(pos, size)
-        covered = []
-        for rect in obstacles:
-            overlap = menu.intersected(rect)
-            covered.append(overlap.width() * overlap.height())
-        return (*covered, (menu.center() - click).manhattanLength())
+        return (*covered_areas(menu, obstacles), (menu.center() - click).manhattanLength())
 
     candidates = (clamp(QPoint(x, y), size, area) for x in xs for y in ys)
     return min(candidates, key=score)
@@ -77,6 +79,29 @@ def read_settings(path, *, current=None):
     if current["initiative"]["enabled"]:
         options["proactive"] = True
     return options
+
+
+class LookMenu(QMenu):
+    """子菜单紧贴主菜单，给鼠标留出连续的移动路径。"""
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        menu = self.parentWidget()
+        pet = menu.parentWidget()
+        if not pet.isVisible():
+            return
+        area = menu.screen().availableGeometry()
+        frame = menu.frameGeometry()
+        row = menu.actionGeometry(self.menuAction()).translated(menu.mapToGlobal(QPoint()))
+        # 从菜单项旁边横向进入子菜单。向上或向下对齐，可以避开聊天窗。
+        xs = (frame.right() + 1, frame.left() - self.width())
+        ys = (row.top(), row.bottom() + 1 - self.height())
+        obstacles = [frame, pet.frameGeometry()]
+        if pet.panel.isVisible():
+            obstacles.append(pet.panel.frameGeometry())
+
+        options = (clamp(QPoint(x, y), self.size(), area) for x in xs for y in ys)
+        self.move(min(options, key=lambda pos: covered_areas(QRect(pos, self.size()), obstacles)))
 
 
 class Pet(QWidget):
@@ -123,6 +148,7 @@ class Pet(QWidget):
         self.worker = worker
         self.worker.ready.connect(self.ready)
         self.worker.connection_changed.connect(self.connection_changed)
+        self.worker.playing.connect(self.play)
         self.worker.answered.connect(self.answered)
         self.worker.stopped.connect(self.stopped)
         self.worker.confirm.connect(self.confirm)
@@ -158,6 +184,8 @@ class Pet(QWidget):
 
     def switch_look(self, key):
         if key == self.look:
+            if key == "doro" and not self.motion:
+                self.toggle_motion()
             return
         _, path, crop, _ = LOOKS[key]
         art = QPixmap(str(path))
@@ -165,6 +193,8 @@ class Pet(QWidget):
             self.notify("找不到这张图片")
             return
         self.look, self.art = key, art
+        if key == "doro":
+            self.motion = True  # 主动选择动态形象时开始播放，重启仍沿用上次的暂停状态。
         self.panel.set_avatar(art, crop)
         self.update_icon()
         self.set_size(self.size_name)
@@ -236,9 +266,9 @@ class Pet(QWidget):
         self.connected = connected
         if self.proactive and connected:
             self.greeting_timer.start()
-        self.panel.add("我在呢，今天想聊点什么？")
+        self.panel.add("嘿，我来啦！")
         self.panel.add(opening)
-        self.panel.set_state(self.status_text(), False)
+        self.panel.dialogue.answered(self.status_text())
         if not self.panel.isVisible():
             self.notify("点我聊天吧")
 
@@ -248,8 +278,9 @@ class Pet(QWidget):
             self.greeting_timer.start()
         else:
             self.greeting_timer.stop()
-        if not self.panel.busy:
-            self.panel.set_state(self.status_text(), False)
+        self.panel.dialogue.online_label = self.status_text()
+        if self.worker.started and not self.panel.busy:
+            self.panel.dialogue.refresh()
         if (notice and self.isVisible() and not self.panel.busy and not self.panel.entry.text()
                 and not quiet(beijing_now(), self.rules) and not QApplication.activeModalWidget()):
             if self.panel.isVisible():
@@ -260,6 +291,16 @@ class Pet(QWidget):
     def status_text(self):
         return "我在听" if self.connected else "本地模式"
 
+    def play(self, job):
+        try:
+            self.panel.dialogue.play(job)
+            if job.shown and not self.panel.isVisible():
+                self.unread = True
+                self.notify("我回复啦")
+        except Exception:
+            job.done.set()
+            raise
+
     def answered(self, text):
         # 切换会话或确认删除后，不再把旧内容显示在同一个窗口里。
         if self.reset_after or text.startswith("当前对话 ["):
@@ -269,8 +310,8 @@ class Pet(QWidget):
             text = text.replace("再单独输入「确认删除」。其他输入取消。", "再在弹窗中确认删除。")
             text = text.replace("每次删除都要再次输入「确认删除」。其他输入取消。", "每次删除都要在弹窗中确认。")
         self.panel.add(text)
-        self.panel.set_state(self.status_text(), False)
-        if not self.panel.isVisible():
+        self.panel.dialogue.answered(self.status_text())
+        if text and not self.panel.isVisible() and not self.unread:
             self.unread = True
             self.notify("我回复啦")
 
@@ -285,6 +326,7 @@ class Pet(QWidget):
             QApplication.quit()
         else:
             self.panel.add(problem)
+            self.panel.dialogue.online_label = ""
             self.panel.set_state("请重新启动", True)
             self.show_panel()
 
@@ -406,8 +448,8 @@ class Pet(QWidget):
 
     def can_greet(self):
         return (self.proactive and self.connected and self.isVisible() and not self.panel.busy
-                and not self.panel.entry.text() and not quiet(beijing_now(), self.rules)
-                and QApplication.activeModalWidget() is None)
+                and not self.panel.entry.drafting() and not self.panel.dialogue.held
+                and not quiet(beijing_now(), self.rules) and QApplication.activeModalWidget() is None)
 
     def check_greeting(self):
         if self.can_greet():
@@ -437,7 +479,19 @@ class Pet(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(MENU_STYLE)
         menu.addAction(f"和 {NAME} 聊天", self.show_panel)
+        looks = LookMenu("切换形象", menu)
+        menu.addMenu(looks)
+        for key, (name, path, _, _) in LOOKS.items():
+            kind = "动态" if key == "doro" else "静态"
+            action = looks.addAction(f"{name}（{kind}）")
+            action.setCheckable(True)
+            action.setChecked(self.look == key)
+            action.setEnabled(path.is_file())
+            action.triggered.connect(lambda checked, selected=key: self.switch_look(selected))
+        if self.look == "doro":
+            menu.addAction("暂停动画" if self.motion else "恢复动画", self.toggle_motion)
         menu.addAction("设置", self.open_settings)
+        menu.addSeparator()
         proactive = menu.addAction("主动聊天")
         proactive.setCheckable(True)
         proactive.setChecked(self.proactive)
@@ -491,6 +545,9 @@ class Pet(QWidget):
 
     def shutdown(self):
         self.greeting_timer.stop()
+        self.panel.dialogue.expiry.stop()
+        self.panel.dialogue.wait.stop()
+        self.panel.dialogue.end_playback()
         self.movie.stop()
         self.worker.stop()
         if self.tray:

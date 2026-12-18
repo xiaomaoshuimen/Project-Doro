@@ -1,4 +1,5 @@
 """一个桌宠对应一个聊天循环。用队列收输入，用 Qt 信号把输出交回界面线程。"""
+from dataclasses import dataclass, field
 from queue import Queue
 from threading import Event, Thread
 
@@ -7,9 +8,21 @@ from services import diagnostics
 from PySide6.QtCore import QObject, Signal
 
 
+@dataclass
+class Delivery:
+    """聊天线程等待界面确认实际展示的部分，主线程始终能接收新输入。"""
+    parts: list
+    energy: float
+    importance: float
+    shown: int = 0
+    pause: bool = False
+    done: Event = field(default_factory=Event)
+
+
 class ChatWorker(QObject):
     ready = Signal(str, bool)  # 开场提示、是否已配置 API
-    answered = Signal(str)
+    playing = Signal(object)
+    answered = Signal(str)  # 本轮落盘后通知界面，附上本地提示
     confirm = Signal(str)
     stopped = Signal(str)
     greeting_ready = Signal(object)
@@ -101,9 +114,19 @@ class ChatWorker(QObject):
             self.last = value
         return value
 
+    def deliver(self, parts, energy, importance):
+        job = Delivery(parts, energy, importance)
+        if not self.closing.is_set():
+            self.playing.emit(job)
+            while not job.done.wait(0.1):
+                if self.closing.is_set():
+                    break
+        return job.shown, job.pause
+
     def run(self):
         from core.interaction import channel
         channel.write = self.lines.append
+        channel.reply = self.deliver
         channel.read = self.read
         problem = ""
         try:

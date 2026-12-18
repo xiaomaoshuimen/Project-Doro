@@ -15,10 +15,11 @@ KINDS = ("基础", "事件", "情感", "共同")
 MODES = {"开启自动记忆": "自动", "关闭自动记忆": "手动", "暂停记忆": "暂停"}
 HELP = f"""{NAME}：可以这样管理长期记忆
   记住 我喜欢看海    或在聊天后输入「记住这件事」
+  保存成功不会另发提示，输入「查看记忆」可核对内容。
   查看记忆          查看记忆 看海
-  每条记忆前的 [数字] 是记忆编号，输入时只填数字。
-  修改记忆 1 我更喜欢爬山    忘记 1
-  忘记前请核对编号和内容，再单独输入「确认删除」。其他输入取消。
+  修改记忆 看海 改成 我更喜欢爬山
+  忘记 看海    匹配多条时请用更具体的关键词。
+  忘记前请核对内容，再单独输入「确认删除」。其他输入取消。
   关闭自动记忆 / 开启自动记忆 / 暂停记忆
   手动模式仍会参考旧记忆。暂停时不提取也不引用，仍可管理。
   修改、忘记或暂停会让模型从新一段对话开始，原聊天记录仍可在本机查看。"""
@@ -87,11 +88,11 @@ def profile_key(text):
 
 
 def remember(data, text, start, kind="手记", number=None):
-    """返回操作结果。自动提取永远不能覆盖手动指定的资料。"""
+    """返回是否有改动和需要提醒的问题。成功时不生成回执。"""
     text = text.strip()
     manual = kind == "手记"
     if not normalized(text) or len(text) > 180 or PRIVATE.search(text):
-        return "请写 1 到 180 字的内容，避免密码、联系方式等隐私。" if manual else ""
+        return False, "请写 1 到 180 字的内容，避免密码、联系方式等隐私。" if manual else ""
     target = None
     key = profile_key(text)
     for item in data["items"]:
@@ -99,49 +100,61 @@ def remember(data, text, start, kind="手记", number=None):
             target = item
             continue
         if normalized(item["text"]) == normalized(text):
-            if number is not None or not manual or item["source"] == "手动":
-                return f"第 {item['id']} 条已记过了。" if manual else ""
+            if number is not None:
+                return False, "这条内容与另一条记忆重复，未修改。"
+            if not manual or item["source"] == "手动":
+                return False, ""
             target = item  # 同一句话手动确认后，后续自动提取不能改写它。
         elif key and profile_key(item["text"]) == key:
             if number is not None:
-                return f"这项资料已存在，请修改第 {item['id']} 条。"
+                return False, "这项资料已存在，请先查看记忆，找到原来的内容再修改。"
             if not manual and item["source"] == "手动":
-                return f"已保留手动记忆 {item['id']}，如需更改请用「修改记忆」。"
+                return False, ""  # 手动指定的资料优先。
             target = item
 
     if target is None:
         if number is not None:
-            return "找不到这个编号，请先查看记忆。"
+            return False, "没有找到这条记忆，请先查看记忆。"
         target = {"id": data["next_id"]}
         data["next_id"] += 1
         data["items"].append(target)
-        action = "已记住"
-    else:
-        action = "已更新"
-        if normalized(target["text"]) != normalized(text):
-            data["start"] = start
-            action = "已更新并开始新对话"
+    elif normalized(target["text"]) != normalized(text):
+        data["start"] = start
     target.update(text=text, source="手动" if manual else "自动", kind=kind,
                   date=beijing_now().date().isoformat())
-    return f"{action} [{target['id']}] {text}"
+    return True, ""
 
 
-EMPTY_HINT = "还没有长期记忆，暂时没有编号。可以输入「记住 我喜欢看海」保存一条。"
+def save_manual(path, data, text, start, number=None):
+    changed, problem = remember(data, text, start, number=number)
+    if problem:
+        say(f"{NAME}：" + problem)
+    elif changed:
+        save_memory(path, data)
 
 
-def find_memory(data, number):
-    """只按长期记忆的实际编号查找，删除后留下的空号不会自动补齐。"""
+EMPTY_HINT = "还没有长期记忆。可以输入「记住 我喜欢看海」保存一条。"
+
+
+def find_memory(data, query):
+    """优先匹配整句，关键词必须唯一。兼容旧指令，内部编号不对外显示。"""
     items = data["items"]
     if not items:
         say(f"{NAME}：" + EMPTY_HINT)
         return None
-    for item in items:
-        if item["id"] == number:
-            return item
-    ids = "、".join(str(item["id"]) for item in items[:10])
-    if len(items) > 10:
-        ids += "…"
-    say(f"{NAME}：没有编号为 {number} 的长期记忆。可用编号为 {ids}。输入「查看记忆」核对内容。")
+    query = query.strip().casefold()
+    if re.fullmatch(r"[0-9]{1,9}", query):
+        matches = [item for item in items if item["id"] == int(query)]
+    else:
+        matches = [item for item in items if item["text"].casefold() == query]
+        if not matches and query:
+            matches = [item for item in items if query in item["text"].casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        say(f"{NAME}：匹配到多条记忆，请用更具体的关键词或完整原话。")
+    else:
+        say(f"{NAME}：没有找到这条记忆。输入「查看记忆」核对内容。")
     return None
 
 
@@ -154,10 +167,19 @@ def show_memory(data, keyword):
     for item in data["items"]:
         if keyword.casefold() in item["text"].casefold():
             found = True
-            say(f"  [{item['id']}] {item['text']}  "
+            say(f"  • {item['text']}  "
                   f"（{item['source']} · {item['kind']} · {item['date']}）")
     if not found:
-        say("  没有匹配的记忆。输入「查看记忆」可列出全部编号。")
+        say("  没有匹配的记忆。输入「查看记忆」可列出全部内容。")
+
+
+def command_match(message):
+    """连发判断和记忆管理共用这条规则，识别时不读写文件。"""
+    # 「忘记带伞了」等日常话语仍走聊天，避免误删。
+    return re.fullmatch(
+        rf"(?:(?i:{re.escape(NAME)})[，,：:\s]+)?(查看记忆|修改记忆|忘记记忆|忘记(?=[0-9：:\s]|$)|请?记住)[：:，,\s]*(.*)",
+        message,
+    )
 
 
 def handle_command(path, message, history, start=None):
@@ -167,11 +189,7 @@ def handle_command(path, message, history, start=None):
     if message == "记忆帮助":
         say(HELP)
         return True
-    # 「忘记带伞了」等日常话语仍走聊天，避免误删。
-    match = re.fullmatch(
-        rf"(?:(?i:{re.escape(NAME)})[，,：:\s]+)?(查看记忆|修改记忆|忘记记忆|忘记(?=[0-9：:\s]|$)|请?记住)[：:，,\s]*(.*)",
-        message,
-    )
+    match = command_match(message)
     if not match and message not in MODES:
         return False
     data = load_memory(path)
@@ -194,25 +212,28 @@ def handle_command(path, message, history, start=None):
                 if not value:
                     say(f"{NAME}：还没有上一句话，可以直接输入「记住 我喜欢看海」。")
                     return True
-            result = remember(data, value, start)
+            save_manual(path, data, value, start)
+            return True
         elif command == "修改记忆":
-            edit = re.fullmatch(r"([0-9]{1,9})[：:\s]+(.+)", value)
+            edit = re.fullmatch(r"(.+?)\s*(?:改成|改为)\s*(.+)", value)
             if not edit:
-                say(f"{NAME}：请按这个格式输入「修改记忆 1 我喜欢看海」。")
+                # 兼容此前使用数字的写法。
+                edit = re.fullmatch(r"([0-9]{1,9})[：:\s]+(.+)", value)
+            if not edit:
+                say(f"{NAME}：请按这个格式输入「修改记忆 看海 改成 我更喜欢爬山」。")
                 return True
-            number = int(edit[1])
-            if find_memory(data, number) is None:
-                return True
-            result = remember(data, edit[2], start, number=number)
+            target = find_memory(data, edit[1])
+            if target is not None:
+                save_manual(path, data, edit[2], start, number=target["id"])
+            return True
         else:
-            if not re.fullmatch(r"[0-9]{1,9}", value):
-                say(f"{NAME}：请先查看记忆，再输入「忘记 编号」。")
+            if not value:
+                say(f"{NAME}：请先查看记忆，再输入「忘记 看海」这样的指令。")
                 return True
-            number = int(value)
-            target = find_memory(data, number)
+            target = find_memory(data, value)
             if target is None:
                 return True
-            description = f"删除所有会话共享的第 {number} 条长期记忆「{target['text']}」"
+            description = f"删除所有会话共享的长期记忆「{target['text']}」"
             if not confirm_delete(description, kept="其他记忆、聊天记录和用量统计"):
                 return True
             # 等待确认时，其他窗口可能已经修改了这条记忆。
@@ -222,7 +243,7 @@ def handle_command(path, message, history, start=None):
             data["items"].remove(target)
             # 不再将旧对话交给模型，避免刚删掉的事实从最近 20 条中再次出现。
             data["start"] = start
-            result = f"已忘记第 {number} 条，接下来从新对话开始。旧聊天仍保留在本机。"
+            result = "已忘记这条记忆，接下来从新对话开始。旧聊天仍保留在本机。"
     if save_memory(path, data):
         say(f"{NAME}：" + result)
     return True
@@ -243,7 +264,7 @@ def save_suggestions(path, data, message, suggestions, start):
         return
     if not suggestions or not can_extract(message):
         return
-    changes = []
+    changed = False
     for suggestion in suggestions[:2]:
         if not isinstance(suggestion, dict) or suggestion.get("kind") not in KINDS:
             continue
@@ -256,9 +277,8 @@ def save_suggestions(path, data, message, suggestions, start):
         if not re.search(r"(?:^|[\s，,。！!、；;：:])" + re.escape(text.strip().rstrip("。！!.")) +
                          r"(?=$|[\s，,。！!、；;：:.])", message):
             continue
-        result = remember(data, text, start, suggestion["kind"])
-        if result:
-            changes.append(result)
-    if changes and save_memory(path, data):
-        for change in changes:
-            say("  自动记忆 · " + change)
+        updated, _ = remember(data, text, start, suggestion["kind"])
+        if updated:
+            changed = True
+    if changed:
+        save_memory(path, data)

@@ -1,0 +1,111 @@
+"""桌宠的接话规则。只看文字和传入的状态，不访问网络、聊天记录或计时器。"""
+import re
+
+from character.identity import NAME
+from character.personality import PROFILE_COMMANDS
+from memory.long_term import MODES, command_match
+from time_system.time_chat import time_query
+
+
+# 需要单独交给本地指令处理器。输入缺了参数也不能拼进上一条聊天。
+COMMANDS = {
+    *PROFILE_COMMANDS, *MODES, "记忆帮助", "再见", "重新连接", "显示用量", "隐藏用量",
+    "运行诊断", "查看诊断", "查看设置", "查看价格", "更新价格", "查看统计", "查看费用",
+    "查看心情", "查看情绪", "情绪详情", "查看兴趣", "查看话题", "查看话题状态", "清空兴趣和话题",
+    "对话帮助", "聊天记录帮助", "会话帮助", "查看聊天记录", "我刚才说了什么",
+    "对话列表", "会话列表", "查看对话列表", "查看会话列表", "查看所有对话",
+    "查看所有会话", "删除上一轮",
+}
+PREFIXES = (
+    "确认删除", "删除消息", "删除第", "删除记录", "删除聊天记录", "删除最近",
+    "清空聊天", "清空所有", "清空全部", "清空当前", "切换对话", "切换会话",
+    "删除对话", "删除会话", "新建对话", "新建会话", "兴趣详情", "话题详情",
+)
+
+
+def _addressed(text):
+    """允许用名字开头，例如「Doro，等等！」。"""
+    return re.sub(rf"^{re.escape(NAME)}[，,：:\s]*", "", text.strip(), flags=re.I)
+
+
+def control(text: str) -> str:
+    """完整短句才控制播放。保留「等等，我还想问……」里的后半句话。"""
+    line = _addressed(text).rstrip("。！？?!.~～… ")
+    if line in ("等等", "等一下", "等下", "先等等", "稍等", "稍等一下", "停一下",
+                "先别说", "先别说了", "先听我说", "听我说完", "我还没说完"):
+        return "pause"
+    if line in ("别说了", "不用说了", "别继续了", "算了", "不说了"):
+        return "drop"
+    if line in ("继续说", "接着说", "你继续说", "你接着说", "继续刚才的话",
+                "刚才你说到哪了", "你刚才说到哪了"):
+        return "resume"
+    return ""
+
+
+def is_local(text: str) -> bool:
+    """一条气泡中只要有本地指令，就不和其他内容合并发给模型。"""
+    for line in text.splitlines():
+        line = line.strip()
+        if (line in COMMANDS or line.startswith(PREFIXES) or command_match(line)
+                or time_query(line) or control(line)):
+            return True
+    return False
+
+
+def corrects(text: str) -> bool:
+    """只把开头明确的纠正当成对上一条的修改，普通追问可留到下一轮。"""
+    line = _addressed(text)
+    return re.match(
+        r"(?:(?:等一下|等下|等等)[，,：:\s]*)?"
+        r"(?:(?:我)?(?:刚才|刚刚)?(?:说|写|打|发)错了(?!吗|么|吧|[？?])"
+        r"|更正一下|口误[，,：:\s]|我的意思是|我是说|不对[，,：:\s]*(?:应该)?是\S)",
+        line,
+    ) is not None
+
+
+def confirmed_text(text: str) -> str:
+    """保留原对话供理解，更正前的内容不再作为提取长期记忆的依据。"""
+    lines = text.splitlines()
+    for index in range(len(lines) - 1, 0, -1):
+        if corrects(lines[index]):
+            return "\n".join(lines[index:])
+    return text
+
+
+def delay_ms(text: str) -> int:
+    """只看最后一条气泡。话没说完时多等一会，直接提问时尽快接话。"""
+    line = text.strip().rsplit("\n", 1)[-1].strip()
+    short = line.rstrip("。！？?!.~～ ")
+    if (line.endswith(("，", ",", "：", ":", "…", "..."))
+            or short.endswith(("我跟你说", "我和你说", "我想跟你说", "我想问你", "我想说",
+                               "我想问你个问题", "你知道吗", "事情是这样的", "我的意思是",
+                               "说错了", "然后", "还有", "但是", "不过", "因为", "所以", "其实"))):
+        return 5600
+    if line.endswith(("？", "?")) or short.endswith(("吗", "呢", "你怎么看", "你觉得怎么样")):
+        return 1400
+    return 2600
+
+
+def playback(text: str, energy: float = 0, importance: float = 50) -> str:
+    """用户插话时，明确的意愿优先。其余情况参考当下情绪和原话题的重要性。"""
+    intent = control(text)
+    if intent == "resume":
+        return "finish"
+    if intent in ("pause", "drop") or corrects(text):
+        return "pause"
+    if re.match(r"(?:等等|等一下|等下)[，,：:\s]|先听我说|我还没说完|我?有急事|别说了|换个话题",
+                _addressed(text)):
+        return "pause"
+    if energy <= -0.5:
+        return "pause"
+    if energy >= 0.6 or importance >= 80:
+        return "finish"
+    return "slow"
+
+
+def is_query(text: str) -> bool:
+    """这些只读指令既不切换会话，也不修改记录，可以插在两次发送之间。"""
+    return ("\n" not in text and is_local(text)
+            and (text.startswith(("查看", "兴趣详情", "话题详情", "情绪详情"))
+                 or text in ("我刚才说了什么", "运行诊断", "对话列表", "会话列表")
+                 or bool(time_query(text))))

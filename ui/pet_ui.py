@@ -1,11 +1,11 @@
 """桌宠的侧边聊天窗。这里只负责显示，聊天与存储仍由原来的程序处理。"""
 from character.identity import NAME
-from character.personality import PROFILE_COMMANDS
+from ui.dialogue import Dialogue, MessageEntry
 from PySide6.QtCore import Qt, QRectF, QSize, QTimer, Signal
 from PySide6.QtGui import (QColor, QIcon, QLinearGradient, QPainter, QPainterPath,
                            QPen, QPixmap, QTextOption)
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu,
                                QMessageBox, QPushButton, QScrollArea, QTextEdit,
                                QVBoxLayout, QWidget)
 
@@ -138,6 +138,10 @@ class ChatPanel(QWidget):
         self.setFixedSize(364, 458)
         self.background = None
         self.busy = True
+        self.pending_parts = []
+        self.reply_timer = QTimer(self)
+        self.reply_timer.setSingleShot(True)
+        self.reply_timer.timeout.connect(self.show_next_part)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 17, 20, 19)
         layout.setSpacing(10)
@@ -161,6 +165,14 @@ class ChatPanel(QWidget):
         more.clicked.connect(lambda: self.menu.popup(more.mapToGlobal(more.rect().bottomLeft())))
         collapse = button("close", "收起聊天 (Esc)")
         collapse.clicked.connect(self.hide)
+        self.finish = QPushButton("说完了")
+        self.finish.setToolTip("现在回复（输入框为空时再按一次回车）")
+        self.finish.setCursor(Qt.PointingHandCursor)
+        self.finish.setStyleSheet("QPushButton {background:#fff; color:#2664cb; font-size:12px;"
+                                  "border-radius:11px; padding:4px 8px;}"
+                                  "QPushButton:disabled {color:#889cbb;}")
+        self.finish.hide()
+        header.addWidget(self.finish)
         header.addWidget(more)
         header.addWidget(collapse)
         layout.addLayout(header)
@@ -189,7 +201,7 @@ class ChatPanel(QWidget):
         self.menu = QMenu(self)
         self.menu.setStyleSheet(MENU_STYLE)
         for action in ("新建对话", "对话列表", "查看聊天记录", "对话帮助", "",
-                       "查看记忆", "记忆帮助", "查看人格档案", "查看统计", "查看价格", "",
+                       "查看记忆", "记忆帮助", "查看人格档案", "查看兴趣", "查看话题", "查看统计", "查看价格", "",
                        "查看时间", "查看相处时间", "同步时间"):
             if action:
                 self.menu.addAction(action, lambda cmd=action: self.send(cmd))
@@ -220,7 +232,7 @@ class ChatPanel(QWidget):
         composer.setStyleSheet("QFrame#composer {background:white; border:1px solid #b9d4f9; border-radius:20px;}")
         row = QHBoxLayout(composer)
         row.setContentsMargins(13, 7, 7, 7)
-        self.entry = QLineEdit()
+        self.entry = MessageEntry()
         self.entry.setPlaceholderText(f"和 {NAME} 说点什么…")
         self.entry.setAccessibleName("消息")
         self.entry.setStyleSheet("border:0; background:transparent; color:#193353; "
@@ -234,9 +246,11 @@ class ChatPanel(QWidget):
             QPushButton:disabled {background:#b1c9ef;}
         """)
         go.clicked.connect(self.submit)
-        self.controls.append(go)
+        self.go = go
         row.addWidget(go)
         layout.addWidget(composer)
+        self.dialogue = Dialogue(self)
+        self.finish.clicked.connect(self.dialogue.shortcut)
         self.set_state("正在准备…", True)
 
     def paintEvent(self, event):
@@ -265,31 +279,60 @@ class ChatPanel(QWidget):
     def set_state(self, label, busy):
         self.busy = busy
         for item in self.controls:
-            item.setEnabled(not busy)
+            item.setEnabled(not self.dialogue.current and bool(self.dialogue.online_label))
+        self.go.setEnabled(bool(self.dialogue.online_label))
+        self.go.setAccessibleName("继续发送" if busy else "发送 (Enter)")
         color = "#4b719f" if busy else "#16766f"
         self.state.setStyleSheet(f"font-size:11px; color:{color};")
         self.state.setText("●  " + label)
 
     def submit(self):
-        if self.send(self.entry.text()):
+        if self.dialogue.accept(self.entry.text()):
             self.entry.clear()
+            self.entry.setFocus()
 
     def send(self, text):
+        """快捷按钮和菜单直接分发。输入框走 submit，支持连续发送。"""
         text = text.strip()
-        if self.busy or not text:
+        if not text or not self.dialogue.online_label or self.dialogue.current:
             return False
-        # 档案只在临时窗口中显示，关闭后聊天区里不会留下档案或查询指令。
-        if text in PROFILE_COMMANDS:
-            self.profile_requested.emit()
-            return True
-        self.set_state("正在想…", True)
-        self.add(text, mine=True)
-        self.submitted.emit(text)
-        return True
+        return self.dialogue.command(text)
+
+    def show_reply(self, parts):
+        self.pending_parts = list(parts)
+        if self.isVisible():
+            self.show_next_part()
+        else:
+            self.finish_reply()
+
+    def show_next_part(self):
+        if not self.pending_parts:
+            return
+        self.add_bubble(self.pending_parts.pop(0))
+        if self.dialogue.playing:
+            self.dialogue.playing.shown += 1
+        if self.pending_parts:
+            pause = min(1600, 800 + len(self.pending_parts[0]) * 30)
+            self.reply_timer.start(pause)
+        else:
+            self.dialogue.end_playback()
+
+    def finish_reply(self):
+        while self.pending_parts:
+            self.show_next_part()
+
+    def hideEvent(self, event):
+        self.finish_reply()
+        super().hideEvent(event)
 
     def add(self, text, mine=False):
         if not text:
             return
+        # 用户抢先接话或程序需要提示时，先补齐上一轮，避免消息交错。
+        self.finish_reply()
+        self.add_bubble(text, mine)
+
+    def add_bubble(self, text, mine=False):
         bubble = Bubble(text, mine, self.width() - 86)
         self.bubbles.addWidget(bubble, 0, Qt.AlignRight if mine else Qt.AlignLeft)
         while self.bubbles.count() > 80:
@@ -303,6 +346,7 @@ class ChatPanel(QWidget):
             bar.setValue(min(bar.maximum(), max(0, last.y() - 6)))
 
     def clear_messages(self):
+        self.dialogue.end_playback()
         while self.bubbles.count():
             self.bubbles.takeAt(0).widget().deleteLater()
 

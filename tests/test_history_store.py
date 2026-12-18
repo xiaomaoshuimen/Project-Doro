@@ -23,7 +23,7 @@ class TestHistoryStore(unittest.TestCase):
         self.enterContext(patch.object(chat, "HISTORY_FILE", self.home))
         self.enterContext(patch.object(chat, "get_current_price"))
         self.usage = self.enterContext(patch.object(chat, "record_usage"))
-        self.generate = self.enterContext(patch.object(chat, "generate_reply", return_value=("收到", None, [])))
+        self.generate = self.enterContext(patch.object(chat, "generate_reply", return_value=("收到", None, [], None)))
 
     def run_chat(self, commands):
         out = io.StringIO()
@@ -112,7 +112,7 @@ class TestHistoryStore(unittest.TestCase):
 
         def remove_file(*args, **kwargs):
             self.away.rename(self.folder / "moved.json")
-            return "模拟回答", None, []
+            return "模拟回答", None, [], None
 
         self.generate.side_effect = remove_file
         self.assertIn("本轮对话未保存", self.run_chat(["发送消息", "再见"]))

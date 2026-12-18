@@ -44,7 +44,7 @@ class TestPet(unittest.TestCase):
         self.enterContext(patch.object(main, "start_auto_update", return_value=Event()))
         self.enterContext(patch("time_system.session.clock.sync", return_value=False))
         self.enterContext(patch.object(main, "get_current_price", return_value=(None, "", None, "")))
-        self.model = self.enterContext(patch.object(main, "generate_reply", return_value=("收到啦", None, [])))
+        self.model = self.enterContext(patch.object(main, "generate_reply", return_value=("收到啦", None, [], None)))
         self.worker = ChatWorker()
         self.pet = pet.Pet(self.worker, self.root / "settings.json")
         self.addCleanup(self.dispose)
@@ -99,8 +99,10 @@ class TestPet(unittest.TestCase):
         bottom = self.pet.geometry().bottom()
         avatar = self.panel.face.pixmap().cacheKey()
         menu = self.pet.make_menu()
-        self.assertNotIn("切换形象", [a.text() for a in menu.actions()])
-        self.pet.switch_look("doro_four")
+        choices = next(a.menu() for a in menu.actions() if a.text() == "切换形象")
+        self.assertEqual(len(choices.actions()), len(pet.LOOKS))
+        self.assertEqual([a.text() for a in choices.actions() if a.isChecked()], ["Doro · 摇摆（动态）"])
+        next(a for a in choices.actions() if "四脚" in a.text()).trigger()
         self.assertEqual(self.pet.look, "doro_four")
         self.assertEqual(self.pet.geometry().bottom(), bottom)
         self.assertNotEqual(avatar, self.panel.face.pixmap().cacheKey())
@@ -125,12 +127,14 @@ class TestPet(unittest.TestCase):
         self.wait(lambda: movie.currentFrameNumber() > 0)
         self.assertTrue(movie.currentPixmap().hasAlphaChannel())
         self.assertEqual(movie.state(), QMovie.Running)
-        self.pet.toggle_motion()
+        menu = self.pet.make_menu()
+        next(a for a in menu.actions() if a.text() == "暂停动画").trigger()
         self.assertEqual(movie.state(), QMovie.Paused)
         paused = movie.currentFrameNumber()
         QTest.qWait(95)
         self.assertEqual(movie.currentFrameNumber(), paused)
-        self.pet.toggle_motion()
+        menu = self.pet.make_menu()
+        next(a for a in menu.actions() if a.text() == "恢复动画").trigger()
         self.wait(lambda: movie.currentFrameNumber() != paused)
         self.pet.hide()
         self.assertEqual(movie.state(), QMovie.Paused)
@@ -140,6 +144,55 @@ class TestPet(unittest.TestCase):
         self.assertNotEqual(movie.state(), QMovie.Running)
         self.pet.switch_look("doro")
         self.assertEqual(movie.state(), QMovie.Running)
+
+    def test_switching_from_static_to_motion_starts_playback_and_keeps_size(self):
+        self.pet.set_size(113)
+        self.pet.toggle_motion()
+        for name in ("歪头（静态）", "四脚（静态）", "摇摆（动态）"):
+            menu = self.pet.make_menu()
+            choices = next(a.menu() for a in menu.actions() if a.text() == "切换形象")
+            next(a for a in choices.actions() if name in a.text()).trigger()
+            if "静态" in name:
+                self.assertNotEqual(self.pet.movie.state(), QMovie.Running)
+                self.assertFalse(any("动画" in a.text() for a in self.pet.make_menu().actions()))
+        self.assertEqual(self.pet.movie.state(), QMovie.Running)
+        self.wait(lambda: self.pet.movie.currentFrameNumber() > 0)
+        prefs = pet.read_settings(self.pet.settings)
+        self.assertEqual((prefs["look"], prefs["size"], prefs["motion"]), ("doro", 113, True))
+        self.model.assert_not_called()
+
+    def test_look_menu_opens_away_from_pet_and_can_select_animation(self):
+        self.pet.switch_look("doro_four")
+        self.pet.move_with_panel(self.pet.screen().availableGeometry().bottomRight())
+        menu = self.pet.make_menu()
+        item = next(a for a in menu.actions() if a.text() == "切换形象")
+        choices = item.menu()
+        shown = []
+
+        def open_looks():
+            menu.setActiveAction(item)
+            QTest.keyClick(menu, Qt.Key_Right)
+
+        def select_dynamic():
+            shown.append((menu.frameGeometry(), choices.frameGeometry(), choices.isVisible()))
+            dynamic = next(a for a in choices.actions() if "动态" in a.text())
+            QTest.mouseClick(choices, Qt.LeftButton, pos=choices.actionGeometry(dynamic).center())
+            menu.close()
+
+        before = self.pet.frameGeometry()
+        center = self.pet.rect().center()
+        event = QContextMenuEvent(QContextMenuEvent.Mouse, center, self.pet.mapToGlobal(center))
+        with patch.object(self.pet, "make_menu", return_value=menu):
+            QTimer.singleShot(10, open_looks)
+            QTimer.singleShot(65, select_dynamic)
+            self.app.sendEvent(self.pet, event)
+        parent, sub, visible = shown[0]
+        self.assertTrue(visible)
+        self.assertFalse(parent.intersects(sub))
+        self.assertFalse(before.intersects(sub))
+        self.assertTrue(self.pet.screen().availableGeometry().contains(sub))
+        self.assertEqual(self.pet.look, "doro")
+        self.assertEqual(self.pet.movie.state(), QMovie.Running)
 
     def test_saved_look_and_legacy_preferences(self):
         prefs = self.root / "prefs.json"
@@ -404,6 +457,15 @@ class TestPet(unittest.TestCase):
                 self.assertFalse(shown[0].intersects(self.panel.frameGeometry()))
         self.model.assert_not_called()
 
+    def enter(self, text):
+        self.panel.entry.setText(text)
+        QTest.keyClick(self.panel.entry, Qt.Key_Return)
+
+    def first_bubble(self, text):
+        self.assertTrue(self.panel.send(text))
+        self.wait(lambda: bool(self.panel.pending_parts))
+        return self.bubble_texts()[-1]
+
     def test_enter_draft_and_collapse(self):
         self.start()
         self.panel.entry.setText("你好")
@@ -412,7 +474,13 @@ class TestPet(unittest.TestCase):
         self.assertFalse(self.panel.send("重复发送"))
         self.panel.entry.setText("还没发的草稿")
         self.panel.hide()
-        self.wait(lambda: self.pet.unread)
+        self.assertFalse(self.panel.dialogue.wait.isActive())
+        self.assertFalse(self.model.called)
+        self.pet.show_panel()
+        self.enter("")  # 明确结束这一组，再写下一条草稿
+        self.panel.entry.setText("还没发的草稿")
+        self.panel.hide()
+        self.wait(lambda: self.pet.unread and not self.panel.busy)
         self.pet.show_panel()
         self.assertFalse(self.pet.unread)
         self.assertEqual(self.panel.entry.text(), "还没发的草稿")
@@ -426,6 +494,300 @@ class TestPet(unittest.TestCase):
         self.assertIn("你好", self.send("我刚才说了什么"))
         self.assertEqual(self.model.call_count, 1)
 
+    def bubble_texts(self):
+        bubbles = self.panel.bubbles
+        return [bubbles.itemAt(i).widget().toPlainText() for i in range(bubbles.count())]
+
+    def test_batch_waits_for_ime_draft_and_sends_once(self):
+        from PySide6.QtGui import QInputMethodEvent
+        self.start()
+        with patch("core.turns.delay_ms", return_value=90):
+            self.enter("我跟你说")
+            self.assertTrue(self.panel.finish.isVisible())
+            self.assertEqual(self.panel.finish.text(), "说完了")
+            self.app.sendEvent(self.panel.entry, QInputMethodEvent("ni", []))
+            QTest.qWait(140)
+            self.assertFalse(self.model.called)
+            self.app.sendEvent(self.panel.entry, QInputMethodEvent("", []))
+            self.panel.entry.setText("今天写了代码")
+            QTest.qWait(140)
+            self.assertFalse(self.model.called)
+            QTest.mouseClick(self.panel.go, Qt.LeftButton)
+            self.enter("是 Python")
+            self.assertEqual(self.bubble_texts()[-3:], ["我跟你说", "今天写了代码", "是 Python"])
+            self.wait(lambda: not self.panel.busy)
+        self.model.assert_called_once()
+        full = "我跟你说\n今天写了代码\n是 Python"
+        self.assertEqual(self.model.call_args.args[1][-1]["content"], full)
+        self.assertEqual(main.load_history()[0]["content"], full)
+        self.assertIn("共 1 轮", self.send("话题详情 编程"))
+        self.model.assert_called_once()
+
+    def test_read_only_shortcut_does_not_apply_queued_chat_to_another_conversation(self):
+        self.start()
+        self.enter("我跟你说")
+        self.enter("查看记忆")
+        self.wait(lambda: not self.panel.dialogue.current)
+        self.assertFalse(self.model.called)
+        self.enter("新建对话 读书")
+        self.assertEqual(self.panel.entry.text(), "新建对话 读书")
+        self.assertFalse(self.panel.dialogue.wait.isActive())
+        self.panel.entry.clear()
+        QTest.mouseClick(self.panel.finish, Qt.LeftButton)
+        self.wait(lambda: not self.panel.busy)
+        self.assertEqual(main.load_history()[0]["content"], "我跟你说")
+        self.model.assert_called_once()
+
+    def test_pause_and_resume_only_unseen_bubbles(self):
+        self.start()
+        self.model.return_value = ("先说第一句。\n再说第二句。\n最后一句。", None, [], None)
+        self.first_bubble("聊聊音乐")
+        self.assertEqual(self.panel.finish.text(), "等等")
+        QTest.mouseClick(self.panel.finish, Qt.LeftButton)
+        self.wait(lambda: not self.panel.busy)
+        self.assertEqual(main.load_history()[-1]["content"], "先说第一句。")
+        self.assertNotIn("最后一句。", self.send("查看聊天记录"))
+        self.assertIn("还没有", self.send("查看话题"))
+        self.enter("接着说")
+        self.wait(lambda: not self.panel.busy)
+        self.assertEqual(main.load_history()[-1]["content"], self.model.return_value[0])
+        self.assertEqual(len(main.load_history()), 2)
+        for line in self.model.return_value[0].splitlines():
+            self.assertEqual(self.bubble_texts().count(line), 1)
+        self.assertIn("共 1 轮", self.send("话题详情 音乐"))
+        self.model.assert_called_once()
+
+    def test_interrupted_reply_never_writes_undelivered_memory(self):
+        self.start()
+        self.model.return_value = ("噢。\n我也爱蓝色。", None, [{"kind": "基础", "text": "我喜欢蓝色"}], None)
+        self.first_bubble("我喜欢蓝色")
+        self.enter("别说了")
+        self.wait(lambda: not self.panel.busy)
+        self.send("接着说")
+        self.assertEqual(main.load_history()[-1]["content"], "噢。")
+        self.assertNotIn("蓝色", self.send("查看记忆"))
+        self.assertNotIn("我也爱蓝色。", self.bubble_texts())
+        self.model.assert_called_once()
+
+    def slow_first_reply(self):
+        release = Event()
+        self.addCleanup(release.set)
+        def answer(*args, **kwargs):
+            if self.model.call_count == 1:
+                release.wait(3)
+                return "原来的回答。", None, [], None
+            return "新答案。", None, [{"kind": "基础", "text": "我喜欢绘画"}], None
+        self.model.side_effect = answer
+        self.panel.send("我喜欢绘画")
+        self.wait(lambda: self.model.called)
+        return release
+
+    def test_correction_while_thinking_discards_stale_reply_but_counts_its_usage(self):
+        self.start()
+        with patch.object(main, "record_usage") as charge:
+            release = self.slow_first_reply()
+            self.enter("说错了，是音乐")
+            self.enter("")
+            release.set()
+            self.wait(lambda: not self.panel.busy)
+            self.assertEqual(charge.call_count, 2)
+        self.assertEqual(self.model.call_count, 2)
+        self.assertEqual([r["content"] for r in main.load_history()],
+                         ["我喜欢绘画\n说错了，是音乐", "新答案。"])
+        self.assertNotIn("原来的回答。", self.bubble_texts())
+        self.assertNotIn("绘画", self.send("查看记忆"))
+        self.assertNotIn("绘画", self.send("查看话题"))
+
+    def test_correction_to_next_batch_leaves_original_in_flight(self):
+        self.start()
+        release = self.slow_first_reply()
+        self.enter("明天去跑步")
+        self.enter("说错了，是后天")
+        self.enter("")
+        self.assertEqual(self.model.call_count, 1)
+        release.set()
+        self.wait(lambda: not self.panel.busy)
+        self.assertEqual([r["content"] for r in main.load_history()],
+                         ["我喜欢绘画", "原来的回答。", "明天去跑步\n说错了，是后天", "新答案。"])
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_pause_before_first_reply_then_supplement_keeps_original_input(self):
+        self.start()
+        release = self.slow_first_reply()
+        self.enter("等等")
+        release.set()
+        self.wait(lambda: not self.panel.busy)
+        self.assertFalse(main.load_history())
+        self.enter("尤其是水彩")
+        self.enter("")
+        self.wait(lambda: not self.panel.busy)
+        self.assertEqual(main.load_history()[0]["content"], "我喜欢绘画\n尤其是水彩")
+        self.assertNotIn("原来的回答。", self.bubble_texts())
+
+    def test_pause_before_first_reply_can_resume_without_retry(self):
+        self.start()
+        release = self.slow_first_reply()
+        self.enter("等等")
+        release.set()
+        self.wait(lambda: not self.panel.busy)
+        self.assertFalse(main.load_history())
+        QTest.mouseClick(self.panel.finish, Qt.LeftButton)
+        self.wait(lambda: not self.panel.busy)
+        self.assertEqual(main.load_history()[-1]["content"], "原来的回答。")
+        self.model.assert_called_once()
+
+    def test_lifecycle_query_and_cancelling_drafts_do_not_close_the_previous_turn(self):
+        self.start()
+        self.send("明天有一场很重要的考试")
+        before = self.history.read_bytes()
+        self.enter("刚才打错了")
+        self.enter("算了")
+        self.wait(lambda: not self.panel.busy)
+        self.assertIn("活跃", self.send("查看话题状态"))
+        self.assertEqual(before, self.history.read_bytes())
+        self.enter("算了")
+        self.wait(lambda: not self.panel.busy)
+        self.assertIn("结束", self.send("查看话题状态"))
+        self.assertEqual(len(main.load_history()), 2)
+        self.model.assert_called_once()
+
+    def test_greeting_after_guess_drops_stale_bubbles_and_uses_one_call(self):
+        self.start()
+        self.send("猜猜我去哪了！")
+        self.model.return_value = ("嗨！\n那猜你去哪儿的事还继续不？到底是哪儿呀？", None, [], None)
+        self.enter("你好呀")
+        self.enter("")
+        self.wait(lambda: not self.panel.busy)
+        self.assertEqual(self.bubble_texts()[-1], "嗨！")
+        self.assertEqual(main.load_history()[-1]["content"], "嗨！")
+        self.assertNotIn("猜猜我去哪", str(self.model.call_args.args[1]))
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_drop_buffered_text_and_mixed_paste_do_not_send(self):
+        self.start()
+        self.enter("不想发这个")
+        self.enter("算了")
+        self.wait(lambda: not self.panel.busy)
+        self.enter("不该发出去\n查看记忆")
+        self.wait(lambda: not self.panel.busy)
+        self.assertIn("单独发送", self.bubble_texts()[-1])
+        self.model.assert_not_called()
+        self.assertEqual(main.load_history(), [])
+
+    def test_short_bubbles_arrive_in_order_and_share_one_turn(self):
+        self.start()
+        reply = "我猜是火锅！\n猜错了再给我一次机会。"
+        self.model.return_value = (reply, None, [], None)
+        before = self.panel.bubbles.count()
+        self.assertEqual(self.first_bubble("猜猜我吃了啥"), "我猜是火锅！")
+        self.assertEqual(self.panel.bubbles.count(), before + 2)
+        self.panel.entry.setText("没猜对")
+        self.wait(lambda: self.panel.bubbles.count() == before + 3 and not self.panel.busy)
+        self.assertEqual(self.bubble_texts()[-2:], reply.splitlines())
+        self.assertEqual(self.panel.entry.text(), "没猜对")
+        self.model.assert_called_once()
+        self.assertEqual([r["content"] for r in main.load_history()], ["猜猜我吃了啥", reply])
+
+    def test_three_paragraphs_stay_separate_at_46_char_boundary(self):
+        self.start()
+        # 三段分别为 13、46、9 个字符。旧逻辑在第二段超过 45 时把整轮合并。
+        lines = ["好，小明，这次换个思路猜。",
+                 "我猜你今天出门去了一个有点“计划感”的地方——图书馆、书店，或者去看展了？反正不像随便遛弯。",
+                 "这么猜有没有沾边？"]
+        self.assertEqual([len(line) for line in lines], [13, 46, 9])
+        reply = "\n\n".join(lines)
+        self.model.return_value = (reply, None, [], None)
+        self.assertEqual(self.first_bubble("猜猜我去哪了！"), lines[0])
+        self.wait(lambda: self.bubble_texts()[-3:] == lines and not self.panel.busy)
+        self.model.assert_called_once()
+        self.assertEqual(main.load_history()[-1]["content"], reply)
+
+    def test_fast_follow_up_shows_immediately_and_waits_for_previous_turn(self):
+        self.start()
+        self.model.side_effect = [("我猜是火锅！\n再给个提示嘛。", None, [], None),
+                                  ("那就是冰淇淋！", None, [], None)]
+        self.assertEqual(self.first_bubble("猜猜看"), "我猜是火锅！")
+        self.enter("是凉的")
+        self.assertEqual(self.bubble_texts()[-1], "是凉的")
+        self.enter("")
+        self.wait(lambda: not self.panel.busy)
+        self.assertEqual(self.bubble_texts()[-4:], ["我猜是火锅！", "是凉的", "再给个提示嘛。", "那就是冰淇淋！"])
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_code_and_local_details_stay_in_single_bubbles(self):
+        self.start()
+        code = "```python\nprint('你好！')\nprint('晚安。')\n```"
+        self.model.return_value = (code, None, [], None)
+        before = self.panel.bubbles.count()
+        self.assertEqual(self.send("给我一个代码示例"), code)
+        details = self.send("情绪详情")
+        self.assertIn("开心", details)
+        self.assertIn("期待", details)
+        self.assertEqual(self.panel.bubbles.count(), before + 4)
+        self.model.assert_called_once()
+
+    def test_late_bubble_never_reaches_new_conversation(self):
+        self.start()
+        self.model.return_value = ("第一句。\n旧对话的第二句。", None, [], None)
+        self.assertEqual(self.first_bubble("你好"), "第一句。")
+        self.enter("等等")
+        self.wait(lambda: not self.panel.busy)
+        new_chat = self.send("新建对话 读书")
+        self.assertIn("当前对话", new_chat)
+        QTest.qWait(1100)
+        self.assertEqual(self.bubble_texts(), [new_chat])
+        self.assertNotIn("旧对话", self.send("接着说"))
+        self.assertEqual(main.load_history(), [])
+        self.model.assert_called_once()
+
+    def test_collapsed_chat_notifies_only_once_for_multiple_bubbles(self):
+        self.start()
+        self.model.return_value = ("别急呀。\n我在听呢。", None, [], None)
+        with patch.object(self.pet, "notify", wraps=self.pet.notify) as notify:
+            self.assertTrue(self.panel.send("我想说件事"))
+            self.panel.hide()
+            self.wait(lambda: self.pet.unread and self.bubble_texts()[-1] == "我在听呢。")
+            notify.assert_called_once_with("我回复啦")
+        self.assertFalse(self.panel.isVisible())
+        self.assertEqual(self.bubble_texts()[-2:], ["别急呀。", "我在听呢。"])
+
+    def test_mood_is_only_shown_on_request(self):
+        from memory.prompt import Reaction
+        self.start()
+        self.model.return_value = ("我猜猜！", None, [], Reaction({"好奇": 20}, False))
+        self.assertEqual(self.send("出个谜语"), "我猜猜！")
+        mood = self.send("查看心情")
+        self.assertIn("好奇", mood)
+        self.assertNotRegex(mood, r"\d")
+        self.assertIn("担心", self.send("情绪详情"))
+        self.model.assert_called_once()
+        self.assertEqual(len(main.load_history()), 2)
+
+    def test_auto_memory_only_shows_the_reply(self):
+        self.start()
+        self.model.return_value = ("你喜欢哪种蓝？", None, [{"kind": "基础", "text": "我喜欢蓝色"}], None)
+        self.assertEqual(self.send("我喜欢蓝色"), "你喜欢哪种蓝？")
+        listed = self.send("查看记忆")
+        self.assertIn("我喜欢蓝色", listed)
+        self.assertNotIn("[1]", listed)
+        self.model.assert_called_once()
+
+    def test_manual_memory_does_not_create_empty_bubble_or_unread_notice(self):
+        self.start()
+        before = self.panel.bubbles.count()
+        self.assertTrue(self.panel.send("记住 我喜欢看海"))
+        self.panel.hide()
+        self.wait(lambda: not self.panel.busy)
+        self.assertFalse(self.pet.unread)
+        self.assertNotEqual(self.pet.hint, "我回复啦")
+        self.assertEqual(self.panel.bubbles.count(), before + 1)
+        self.pet.show_panel()
+        self.assertTrue(self.panel.entry.isEnabled())
+        listed = self.send("查看记忆")
+        self.assertIn("我喜欢看海", listed)
+        self.assertNotIn("[1]", listed)
+        self.model.assert_not_called()
+
     def test_deletion_confirmation(self):
         self.start()
         self.send("一句测试")
@@ -438,11 +800,13 @@ class TestPet(unittest.TestCase):
         self.assertEqual(main.load_history(), [])
         self.assertEqual(self.panel.bubbles.count(), 1)
         self.send("记住 我喜欢天文")
-        with patch.object(self.panel, "confirm_delete", return_value=False):
-            self.assertIn("取消", self.send("忘记 1"))
+        with patch.object(self.panel, "confirm_delete", return_value=False) as memory_confirm:
+            self.assertIn("取消", self.send("忘记 天文"))
+            self.assertIn("我喜欢天文", memory_confirm.call_args.args[0])
+            self.assertNotIn("第 1 条", memory_confirm.call_args.args[0])
         self.assertIn("天文", self.send("查看记忆"))
         with patch.object(self.panel, "confirm_delete", return_value=True):
-            self.assertIn("已忘记", self.send("忘记 1"))
+            self.assertIn("已忘记", self.send("忘记 天文"))
         self.assertNotIn("我喜欢天文", self.send("查看记忆"))
         self.assertEqual(self.model.call_count, 1)
 

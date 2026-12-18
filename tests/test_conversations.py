@@ -13,7 +13,38 @@ from openai import APIStatusError, APITimeoutError
 from services import billing, config
 from memory import conversations
 from core import chat as main
+from core.interaction import reply_parts
 from memory import long_term as memory
+
+
+class ReplyPartsTests(unittest.TestCase):
+    def test_short_replies_prefer_natural_breaks_and_keep_all_text(self):
+        self.assertEqual(reply_parts("晚安呀"), ["晚安呀"])
+        self.assertEqual(reply_parts("欸？！真的？\n太好了！"), ["欸？！真的？", "太好了！"])
+        self.assertEqual(reply_parts("欸？！真的？太好了！"), ["欸？！", "真的？", "太好了！"])
+        self.assertEqual(reply_parts("我猜 3.14。对不对？"), ["我猜 3.14。", "对不对？"])
+        text = "等一下。我想到了！等等。再给个提示？"
+        parts = reply_parts(text)
+        self.assertEqual(len(parts), 3)
+        self.assertEqual("".join(parts), text)
+
+    def test_a_longer_middle_paragraph_does_not_merge_the_whole_reply(self):
+        for length in (44, 45, 46, 80, 100, 101, 165):
+            lines = ["我想想。", "嗯" * length, "猜中了吗？"]
+            with self.subTest(length=length):
+                self.assertEqual(reply_parts("\r\n\r\n".join(lines)), lines)
+        self.assertEqual(reply_parts("我猜“海边”。我就押这个！"), ["我猜“海边”。", "我就押这个！"])
+        lines = ["等等。", "我想想。", "有了！", "是不是去了山上？"]
+        bubbles = reply_parts("\n".join(lines))
+        self.assertTrue(2 <= len(bubbles) <= 3)
+        self.assertEqual("\n".join(bubbles), "\n".join(lines))
+
+    def test_keep_structured_and_long_answers_intact(self):
+        for text in ("1. 导入模块\n2. 创建窗口", "买点水果：\n- 西瓜\n- 草莓",
+                     "可以！\nhttps://example.org/a?b=1", "她说“真的吗？我也想去。”",
+                     "第一步：打开程序。\n第二步：输入文字。", "可以。\n" + "详细说明" * 30):
+            with self.subTest(text=text):
+                self.assertEqual(reply_parts(text), [text])
 
 
 class TestConversations(unittest.TestCase):
@@ -47,6 +78,22 @@ class TestConversations(unittest.TestCase):
             rows.append({"role": "user", "content": f"问题{i}"})
             rows.append({"role": "assistant", "content": f"回答{i}"})
         self.path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf8")
+
+    def test_one_reply_with_multiple_parts_is_stored_and_billed_once(self):
+        body = "我猜是火锅！\n再给我一次机会嘛。"
+        answer = self.create.return_value.choices[0].message
+        answer.content = body + '\n<DORO_EMOTION>{"好奇":10}\n<DORO_MEMORY>[{"kind":"基础","text":"我喜欢火锅"}]'
+        output = self.chat("我喜欢火锅")
+        self.assertIn("Doro： 我猜是火锅！\nDoro： 再给我一次机会嘛。", output)
+        self.assertNotIn("<DORO", output)
+        self.create.assert_called_once()
+        self.assertEqual(billing.load_stats()["rounds"], 1)
+        self.assertEqual(self.contents(), ["我喜欢火锅", body])
+        self.assertEqual(len(memory.load_memory(self.memory)["items"]), 1)
+        answer.content = "好呀。"
+        self.chat("再猜猜")
+        sent = self.create.call_args.kwargs["messages"]
+        self.assertEqual([m["content"] for m in sent if m["role"] == "assistant"], [body])
 
     def test_local_commands_stay_local_without_a_key(self):
         self.client = None

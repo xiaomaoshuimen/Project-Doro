@@ -133,6 +133,12 @@ class LocalTimeTests(unittest.TestCase):
         self.assertNotIn("你好", self.path.read_text(encoding="utf8"))
         self.assertIn("初遇日尚不确定", self.create.call_args.kwargs["messages"][0]["content"])
 
+    def test_returning_user_gets_a_familiar_local_introduction(self):
+        self.chat("好久不见")
+        self.assertIn("我是 Doro 呀", self.chat("你是谁？"))
+        self.create.assert_called_once()
+        self.assertEqual(len(main.load_history()), 2)
+
     def test_forget_or_clear_does_not_change_identity(self):
         first = {"version": 1, "first_meeting": "2028-02-28"}
         self.path.write_text(json.dumps(first), encoding="utf8")
