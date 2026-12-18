@@ -95,7 +95,8 @@ def chat_loop(link, book, session, show_help, greeting=None):
             if action == "resume":
                 waiting, paused = paused, None
                 if (waiting and time.monotonic() < waiting.expires and waiting.target == target
-                        and load_book(target) == book):
+                        and load_book(target) == book
+                        and load_memory(link.root / storage.MEMORIES) == waiting.memory):
                     paused = present(waiting, link.root, book, session)
                 else:
                     say("刚才的话已经说完啦。")

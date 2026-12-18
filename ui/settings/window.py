@@ -1,6 +1,6 @@
 """设置中心只负责导航、保存和取消。每一页都以桌宠为参数，独立管理自己的预览。"""
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
                                QPushButton, QVBoxLayout, QWidget)
 
@@ -9,12 +9,14 @@ from services import diagnostics
 from ui.settings.appearance import AppearancePage
 from ui.settings.background import BackgroundPage
 from ui.settings.history import HistoryPage
+from ui.settings.memory import MemoryPage
 
 # 标题、说明、图标名、页面。未来添加项目时在这里登记。
 MODULES = (
     ("聊天背景", "选择聊天窗口的背景图片", "image", BackgroundPage),
     ("形象大小", "调整桌面上 Doro 的大小", "size", AppearancePage),
-    ("聊天记录", "查看或更改本机保存位置", "folder", HistoryPage),
+    ("聊天记录", "更改保存位置或清空全部聊天记录", "folder", HistoryPage),
+    ("长期记忆", "查找、修改或删除 Doro 记住的事情", "memory", MemoryPage),
 )
 
 STYLE = """
@@ -27,6 +29,17 @@ QLabel#value {font-size:16px; color:#245cc4; font-weight:600;}
 QLabel#warning {color:#a24426; font-size:13px;}
 QPlainTextEdit, QComboBox, QLineEdit {color:#193967; background:white; border:1px solid #d1dff5;
                                    border-radius:8px; padding:7px; font-size:14px;}
+QListWidget {background:#f5f8ff; color:#193967; border:1px solid #dfebff; border-radius:10px;
+             padding:4px; font-size:14px; outline:none;}
+QListWidget::item {padding:7px 9px; border-radius:6px;}
+QListWidget::item:hover {background:#e8f0ff;}
+QListWidget::item:selected {background:#dbe9ff; color:#134faa;}
+QListWidget::item:disabled:!selected {color:#7184a1;}
+QListWidget QScrollBar:vertical, QPlainTextEdit QScrollBar:vertical {
+    width:7px; background:transparent; margin:3px 0;}
+QScrollBar::handle:vertical {background:#bbcfeb; border-radius:3px; min-height:18px;}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0;}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {background:transparent;}
 QCheckBox {spacing:8px;}
 QFrame#card {background:white; border:1px solid #dce6f7; border-radius:18px;}
 QPushButton {background:white; border:1px solid #cbdaf1; border-radius:11px; color:#275290;
@@ -39,6 +52,7 @@ QPushButton#apply:hover {background:#1c53b9;}
 QPushButton#apply:disabled {background:#91add9;}
 QPushButton#clear {color:#a83d42; border-color:#f3cecf;}
 QPushButton#clear:hover {background:#fff2f1;}
+QPushButton#clear:disabled {background:#f5f7fb; color:#889cbb; border-color:#e1e8f3;}
 QPushButton#row {min-height:82px; background:white; border:1px solid #dfe9fa; border-radius:16px; padding:0;}
 QPushButton#row:hover, QPushButton#row:focus {background:#f9fbff; border-color:#85aff5;}
 QPushButton#row:pressed {background:#e5effe;}
@@ -52,7 +66,7 @@ QSlider::handle:horizontal {background:white; border:2px solid #3973da; border-r
 def glyph(kind):
     """用矢量线条画小图标，避免依赖电脑是否安装了表情字体。"""
     colors = {"image": ("#e5efff", "#3167ca"), "size": ("#f0eaff", "#7852c9"),
-              "folder": ("#e0f6f3", "#187e78")}
+              "folder": ("#e0f6f3", "#187e78"), "memory": ("#ffebef", "#c34a69")}
     bg, fg = colors.get(kind, ("#e8effc", "#52709e"))
     icon = QPixmap(88, 88)
     icon.fill(Qt.transparent)
@@ -82,6 +96,11 @@ def glyph(kind):
         p.drawPolyline([QPointF(11, 19), QPointF(11, 14), QPointF(19, 14),
                         QPointF(22, 17), QPointF(31, 17), QPointF(31, 20)])
         p.drawRoundedRect(QRectF(11, 19, 22, 12), 2.5, 2.5)
+    elif kind == "memory":
+        heart = QPainterPath(QPointF(22, 32))
+        heart.cubicTo(4, 21, 15, 7, 22, 16)
+        heart.cubicTo(29, 7, 40, 21, 22, 32)
+        p.drawPath(heart)
     p.end()
     return icon
 
@@ -160,9 +179,9 @@ class SettingsDialog(QDialog):
         buttons = QHBoxLayout(self.actions)
         buttons.setContentsMargins(0, 0, 0, 0)
         buttons.addStretch()
-        cancel = QPushButton("取消")
-        cancel.clicked.connect(self.reject)
-        buttons.addWidget(cancel)
+        self.cancel_button = QPushButton("取消")
+        self.cancel_button.clicked.connect(self.reject)
+        buttons.addWidget(self.cancel_button)
         self.apply = QPushButton("保存")
         self.apply.setObjectName("apply")
         self.apply.clicked.connect(self.save)
@@ -217,6 +236,12 @@ class SettingsDialog(QDialog):
         self.back.show()
         self.card.show()
         self.actions.show()
+        self.cancel_button.setText("关闭" if isinstance(self.page, MemoryPage) else "取消")
+        self.apply.setEnabled(True)
+        if isinstance(self.page, MemoryPage):
+            self.apply.setEnabled(False)
+            self.page.can_save.connect(self.apply.setEnabled)
+            self.page.search.setFocus()
         self.resize_page()
 
     def save(self):
@@ -233,6 +258,8 @@ class SettingsDialog(QDialog):
         self.accept()
 
     def reject(self):
+        if self.pet.clearing_history is self:
+            return  # 等聊天线程完成确认或写入，再允许关闭弹窗。
         if self.page:
             self.page.cancel()
         super().reject()

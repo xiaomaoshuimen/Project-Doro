@@ -156,7 +156,9 @@ class Dialogue(QObject):
         if not query:
             self.held = False
             self.paused_input = ""
-        self.panel.add_bubble(text, mine=True)
+        # 新建和切换是界面操作，等待本机写入时也不要闪出一条命令气泡。
+        if not text.startswith(("新建对话", "新建会话", "切换对话", "切换会话")):
+            self.panel.add_bubble(text, mine=True)
         self.dispatch(text)
         return True
 

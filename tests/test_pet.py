@@ -77,7 +77,7 @@ class TestPet(unittest.TestCase):
         self.assertTrue(self.panel.send(text))
         self.wait(lambda: not self.panel.busy)
         bubbles = self.panel.bubbles
-        return bubbles.itemAt(bubbles.count()-1).widget().toPlainText()
+        return bubbles.itemAt(bubbles.count()-1).widget().toPlainText() if bubbles.count() else ""
 
     def test_desktop_icon_and_sprite(self):
         self.assertEqual(set(pet.LOOKS), {"doro", "doro_still", "doro_four"})
@@ -250,13 +250,13 @@ class TestPet(unittest.TestCase):
         self.model.assert_not_called()
         self.assertFalse(self.history.exists())
 
-    def test_settings_has_three_modules_and_can_undo_a_live_preview(self):
+    def test_settings_has_four_modules_and_can_undo_a_live_preview(self):
         original = self.pet.geometry()
         dialog = SettingsDialog(self.pet)
         dialog.show()
         self.app.processEvents()
         rows = dialog.findChildren(QPushButton, "row")
-        self.assertEqual([r.accessibleName() for r in rows], ["聊天背景", "形象大小", "聊天记录"])
+        self.assertEqual([r.accessibleName() for r in rows], ["聊天背景", "形象大小", "聊天记录", "长期记忆"])
         self.assertTrue(all(r.height() >= 70 for r in rows))
         menu = self.pet.make_menu()
         actions = [a.text() for a in menu.actions()]
@@ -487,16 +487,49 @@ class TestPet(unittest.TestCase):
         self.assertEqual(self.model.call_count, 1)
         self.assertEqual([r["content"] for r in main.load_history()], ["你好", "收到啦"])
         self.assertIn("你好", self.send("查看聊天记录"))
-        self.assertIn("当前对话", self.send("新建对话 读书"))
-        self.assertEqual(self.panel.bubbles.count(), 1)
+        self.assertEqual(self.send("新建对话 读书"), "")
+        self.assertEqual(self.panel.bubbles.count(), 0)
         self.assertEqual(main.load_history(), [])
-        self.assertIn("当前对话", self.send("切换对话 1"))
+        self.assertEqual(self.send("切换对话 1"), "")
         self.assertIn("你好", self.send("我刚才说了什么"))
         self.assertEqual(self.model.call_count, 1)
 
     def bubble_texts(self):
         bubbles = self.panel.bubbles
         return [bubbles.itemAt(i).widget().toPlainText() for i in range(bubbles.count())]
+
+    def test_new_chat_menu_is_silent_and_does_not_send_the_draft(self):
+        self.start()
+        self.panel.entry.setText("未发送的草稿")
+        before = self.bubble_texts()
+        self.worker.greeting = (0, "上一段对话的问候")
+        new_chat = next(a for a in self.panel.menu.actions() if a.text() == "新建对话")
+        new_chat.trigger()
+        self.assertEqual(self.bubble_texts(), before)  # 不闪现命令气泡
+        self.panel.hide()
+        self.wait(lambda: not self.panel.busy)
+        self.assertEqual(self.bubble_texts(), [])
+        self.assertEqual(self.panel.entry.text(), "未发送的草稿")
+        self.assertIsNone(self.worker.greeting)
+        self.assertFalse(self.pet.unread)
+        self.assertFalse(self.pet.hint)
+        self.pet.show_panel()
+        self.assertIn("[2] 对话 2", self.send("对话列表"))
+        self.model.assert_not_called()
+
+    def test_session_errors_keep_bubbles_and_ordinary_replies_are_not_filtered(self):
+        self.start()
+        reply = "当前对话 [5] 对话 5。"
+        self.model.return_value = (reply, None, [], None)
+        self.assertEqual(self.send("帮我复述"), reply)
+        self.assertIn("没有这个对话", self.send("切换会话 999"))
+        with patch("memory.conversations.save_json", side_effect=OSError):
+            self.assertIn("未保存", self.send("新建会话"))
+            with patch.object(self.panel, "confirm_delete", return_value=True):
+                self.assertIn("未保存", self.send("清空全部聊天记录"))
+        self.assertIn(reply, self.bubble_texts())
+        self.assertEqual(len(main.load_history()), 2)
+        self.model.assert_called_once()
 
     def test_batch_waits_for_ime_draft_and_sends_once(self):
         from PySide6.QtGui import QInputMethodEvent
@@ -732,10 +765,9 @@ class TestPet(unittest.TestCase):
         self.assertEqual(self.first_bubble("你好"), "第一句。")
         self.enter("等等")
         self.wait(lambda: not self.panel.busy)
-        new_chat = self.send("新建对话 读书")
-        self.assertIn("当前对话", new_chat)
+        self.assertEqual(self.send("新建对话 读书"), "")
         QTest.qWait(1100)
-        self.assertEqual(self.bubble_texts(), [new_chat])
+        self.assertEqual(self.bubble_texts(), [])
         self.assertNotIn("旧对话", self.send("接着说"))
         self.assertEqual(main.load_history(), [])
         self.model.assert_called_once()
@@ -796,7 +828,7 @@ class TestPet(unittest.TestCase):
             self.assertIn("2 条消息", ask.call_args.args[0])
         self.assertEqual(len(main.load_history()), 2)
         with patch.object(self.panel, "confirm_delete", return_value=True):
-            self.assertIn("已删除", self.send("清空当前对话"))
+            self.assertEqual(self.send("清空当前对话"), "已删除。")
         self.assertEqual(main.load_history(), [])
         self.assertEqual(self.panel.bubbles.count(), 1)
         self.send("记住 我喜欢天文")

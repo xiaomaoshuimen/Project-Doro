@@ -143,6 +143,7 @@ class Pet(QWidget):
         self.movie.setCacheMode(QMovie.CacheAll)
         self.movie.frameChanged.connect(self.update)
         self.reset_after = False
+        self.clearing_history = None
         self.connected = False
         self.unread = False
         self.worker = worker
@@ -157,6 +158,7 @@ class Pet(QWidget):
         self.panel.submitted.connect(self.worker.cancel_greeting)
         self.panel.submitted.connect(self.worker.inbox.put)
         self.panel.profile_requested.connect(self.open_profile)
+        self.panel.settings_requested.connect(self.open_settings)
         self.set_size(options.get("size"), save=False)
         xy = [options.get("x"), options.get("y")]
         if all(type(i) is int and abs(i) < 1000000 for i in xy) and QGuiApplication.screenAt(QPoint(*xy)):
@@ -301,10 +303,46 @@ class Pet(QWidget):
             job.done.set()
             raise
 
+    def clear_chat_view(self):
+        """已成功切换或清空对话。丢弃旧气泡和续说状态，保留输入框草稿。"""
+        self.worker.cancel_greeting()
+        self.worker.greeting = None
+        self.panel.clear_messages()
+        self.panel.dialogue.expiry.stop()
+        self.panel.dialogue.expire()
+        self.unread = False
+        self.notify("")
+
+    def clear_from_settings(self, dialog):
+        self.clearing_history = dialog
+        dialog.setEnabled(False)
+        self.panel.dialogue.dispatch("清空全部聊天记录")
+
+    def finish_clear(self, text):
+        dialog, self.clearing_history = self.clearing_history, None
+        dialog.setEnabled(True)
+        if self.reset_after and text.startswith("已删除。"):
+            self.clear_chat_view()
+            dialog.reject()
+            self.notify("聊天记录已清空")
+        elif not text.startswith("已取消"):
+            QMessageBox.warning(dialog, "未能清空聊天记录", text or "请检查记录文件后重试。")
+        self.reset_after = False
+
     def answered(self, text):
-        # 切换会话或确认删除后，不再把旧内容显示在同一个窗口里。
-        if self.reset_after or text.startswith("当前对话 ["):
-            self.panel.clear_messages()
+        if self.clearing_history is not None:
+            self.finish_clear(text)
+            self.panel.dialogue.answered(self.status_text())
+            return
+        # 只在操作成功时清屏。终端的会话编号不作为 Doro 的回复，其他提示保留。
+        notice, separator, rest = text.partition("\n")
+        if notice.startswith("当前对话 ["):
+            self.clear_chat_view()
+            text = rest
+        elif self.reset_after and notice.startswith(("已删除", "已忘记", "已经恢复最初的兴趣")):
+            self.clear_chat_view()
+            if notice.startswith("已删除。当前对话 ["):
+                text = "已删除。" + separator + rest
         self.reset_after = False
         if text.startswith(("可以这样管理长期记忆", "聊天记录管理")):
             text = text.replace("再单独输入「确认删除」。其他输入取消。", "再在弹窗中确认删除。")
@@ -316,12 +354,18 @@ class Pet(QWidget):
             self.notify("我回复啦")
 
     def confirm(self, preview):
-        self.show_panel()
-        confirmed = self.panel.confirm_delete(preview)
+        if self.clearing_history is not None:
+            preview += "\n\n只影响当前保存位置。旧目录的副本和备份不会删除。"
+            confirmed = self.panel.confirm_delete(preview, parent=self.clearing_history)
+        else:
+            self.show_panel()
+            confirmed = self.panel.confirm_delete(preview)
         self.reset_after = confirmed
         self.worker.inbox.put("确认删除" if confirmed else "")
 
     def stopped(self, problem):
+        if self.clearing_history is not None:
+            self.finish_clear(problem)
         if not problem:
             QApplication.quit()
         else:

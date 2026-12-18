@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMes
                                QPushButton, QVBoxLayout, QWidget)
 
 from services import history_store
+from ui.settings import require_idle
 
 
 class HistoryPage(QWidget):
@@ -47,22 +48,40 @@ class HistoryPage(QWidget):
         self.destination.setReadOnly(True)
         self.destination.setAccessibleName("新保存位置")
         layout.addWidget(self.destination)
-        layout.addStretch()
         tip = QLabel("更改位置会复制全部聊天记录，原文件仍会保留。长期记忆、性格和用量统计不受影响。")
         tip.setObjectName("note")
         tip.setWordWrap(True)
         layout.addWidget(tip)
+        layout.addStretch()
+        line = QWidget()
+        line.setFixedHeight(1)
+        line.setStyleSheet("background:#e4ecf8;")
+        layout.addWidget(line)
+        clear = QHBoxLayout()
+        warning = QLabel("清空所有对话，保留长期记忆。")
+        warning.setObjectName("note")
+        warning.setWordWrap(True)
+        clear.addWidget(warning, 1)
+        self.clear_button = QPushButton("清空全部聊天记录")
+        self.clear_button.setObjectName("clear")
+        self.clear_button.setAutoDefault(False)
+        self.clear_button.setEnabled(False)
+        self.clear_button.clicked.connect(self.clear_history)
+        clear.addWidget(self.clear_button)
+        layout.addSpacing(5)
+        layout.addLayout(clear)
         try:
             path = history_store.history_path(self.root)
             self.current = path.parent
             self.address.setText(str(path))
             self.address.setToolTip(str(path))
             self.address.setCursorPosition(0)
-            self.select(self.current)
             active = history_store.active_path(self.root)
+            self.select(self.current)
             count = active.stat().st_size if active.exists() else 0
             size.setText(f"{count:,} B" if count < 1024 else f"{count / 1024:,.1f} KB")
         except (OSError, ValueError):
+            self.clear_button.setEnabled(False)
             self.pending.setText("找不到当前记录或位置配置有误，请检查原目录。")
             self.pending.setObjectName("warning")
             self.destination.hide()
@@ -82,11 +101,24 @@ class HistoryPage(QWidget):
     def select(self, folder):
         self.target = folder
         changed = self.target != self.current
+        self.clear_button.setEnabled(not changed)
+        self.clear_button.setToolTip("请先保存或取消位置变更" if changed else "只清空当前保存位置中的所有对话")
         self.pending.setText("保存后将使用" if changed else "选择本机文件夹后，点「保存」确认更改。")
         self.destination.setVisible(changed)
         self.destination.setText(str(folder / "history.json"))
         self.destination.setToolTip(self.destination.text())
         self.destination.setCursorPosition(0)
+
+    def clear_history(self):
+        try:
+            require_idle(self.pet)
+            if self.target != self.current or history_store.active_path(self.root).parent != self.current:
+                raise ValueError("保存位置发生了变化，请核对后重新打开聊天记录设置。")
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "暂时无法清空", str(error))
+            return
+        # 交给现有聊天线程生成删除预览、等用户确认，再同时更新文件和内存里的记录。
+        self.pet.clear_from_settings(self.window())
 
     def cancel(self):
         # 选择文件夹仅更新本页，用户确认后才会写入。
@@ -95,11 +127,7 @@ class HistoryPage(QWidget):
     def save(self):
         if self.target == self.current:
             return
-        self.pet.worker.cancel_greeting()
-        if self.pet.panel.busy or self.pet.worker.check_job is not None:
-            raise ValueError("Doro 还在处理消息，请等她完成后再更改位置。")
-        if getattr(self.pet.worker.link, "reason", "") == "history":
-            raise ValueError("请先恢复原聊天记录并重启 Doro，再更改保存位置。")
+        require_idle(self.pet)
         answer = QMessageBox.question(
             self, "确认更改聊天记录位置",
             f"将全部聊天记录复制到以下文件夹，并让今后的聊天保存到这里吗？\n\n{self.target}\n\n"

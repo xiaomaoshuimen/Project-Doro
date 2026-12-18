@@ -130,6 +130,7 @@ def paint_backdrop(p, rect, background):
 class ChatPanel(QWidget):
     submitted = Signal(str)
     profile_requested = Signal()
+    settings_requested = Signal()
 
     def __init__(self, sprite, crop):
         super().__init__(None, FLAGS)
@@ -207,6 +208,9 @@ class ChatPanel(QWidget):
                 self.menu.addAction(action, lambda cmd=action: self.send(cmd))
             else:
                 self.menu.addSeparator()
+
+        self.menu.addSeparator()
+        self.menu.addAction("设置", self.settings_requested.emit)
 
         shortcuts = QHBoxLayout()
         shortcuts.setSpacing(7)
@@ -356,14 +360,23 @@ class ChatPanel(QWidget):
         else:
             super().keyPressEvent(event)
 
-    def confirm_delete(self, preview):
-        box = QMessageBox(self)
-        box.setWindowTitle(f"{NAME} · 确认删除")
-        box.setTextFormat(Qt.PlainText)
-        box.setText(preview)
-        cancel = box.addButton("取消", QMessageBox.RejectRole)
-        delete = box.addButton("确认删除", QMessageBox.DestructiveRole)
-        box.setDefaultButton(cancel)
-        box.setEscapeButton(cancel)
-        box.exec()
-        return box.clickedButton() is delete
+    def confirm_delete(self, preview, *, parent=None):
+        return confirm_removal(parent or self, preview, clear_all=parent is not None)
+
+
+def confirm_removal(parent, preview, *, clear_all=False):
+    """预览始终按纯文本显示。只有主动按下对应的确认按钮才删除。"""
+    box = QMessageBox(parent)
+    action = "确认清空" if clear_all else "确认删除"
+    box.setWindowTitle(f"{NAME} · {action}")
+    box.setTextFormat(Qt.PlainText)
+    box.setText(preview)
+    cancel = box.addButton("取消", QMessageBox.RejectRole)
+    delete = box.addButton(action, QMessageBox.DestructiveRole)
+    delete.setObjectName("clear")
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec()
+    confirmed = box.clickedButton() is delete
+    box.deleteLater()
+    return confirmed
