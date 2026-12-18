@@ -1,6 +1,7 @@
 """启动 Doro 桌宠。双击桌面快捷方式，或从项目目录运行 python pet.py。"""
 import hashlib
 import json
+import random
 import sys
 from contextlib import closing
 
@@ -13,6 +14,7 @@ from character.identity import NAME
 from core.initiative import acknowledge, quiet
 from time_system.network_clock import beijing_now
 from ui.personality_ui import DiagnosticsDialog, confirm_proactive, show_profile
+from ui.settings import require_idle
 from ui.settings.appearance import sprite_height, valid_size
 from ui.settings.background import load_background
 from ui.settings.window import SettingsDialog
@@ -128,6 +130,10 @@ class Pet(QWidget):
         self.greeting_timer = QTimer(self)
         self.greeting_timer.setInterval(60_000)
         self.greeting_timer.timeout.connect(self.check_greeting)
+        self.thinking_timer = QTimer(self)
+        self.thinking_timer.setSingleShot(True)
+        self.thinking_timer.timeout.connect(self.check_thinking)
+        self.thinking_mode = initial["thinking"]["mode"]
         self.drag_origin = None
         self.dragged = False
         self.panel = ChatPanel(self.art, LOOKS[self.look][2])
@@ -144,6 +150,7 @@ class Pet(QWidget):
         self.movie.frameChanged.connect(self.update)
         self.reset_after = False
         self.clearing_history = None
+        self.deleting_session = False
         self.connected = False
         self.unread = False
         self.worker = worker
@@ -154,7 +161,10 @@ class Pet(QWidget):
         self.worker.stopped.connect(self.stopped)
         self.worker.confirm.connect(self.confirm)
         self.worker.greeting_ready.connect(self.receive_greeting)
+        self.worker.page_ready.connect(self.receive_page)
+        self.panel.sessions_view.remove_requested.connect(self.delete_from_list)
         self.panel.entry.textChanged.connect(self.worker.cancel_greeting)
+        self.panel.entry.composing.connect(self.worker.cancel_greeting)
         self.panel.submitted.connect(self.worker.cancel_greeting)
         self.panel.submitted.connect(self.worker.inbox.put)
         self.panel.profile_requested.connect(self.open_profile)
@@ -266,6 +276,7 @@ class Pet(QWidget):
 
     def ready(self, opening, connected):
         self.connected = connected
+        self.schedule_thinking()
         if self.proactive and connected:
             self.greeting_timer.start()
         self.panel.add("嘿，我来啦！")
@@ -276,6 +287,8 @@ class Pet(QWidget):
 
     def connection_changed(self, connected, notice):
         self.connected = connected
+        if self.thinking_mode == "联网":
+            self.schedule_thinking()
         if self.proactive and connected:
             self.greeting_timer.start()
         else:
@@ -329,22 +342,58 @@ class Pet(QWidget):
             QMessageBox.warning(dialog, "未能清空聊天记录", text or "请检查记录文件后重试。")
         self.reset_after = False
 
+    def delete_from_list(self, number):
+        view = self.panel.sessions_view
+        if self.deleting_session or not view.isVisible():
+            return
+        try:
+            require_idle(self)
+        except ValueError as error:
+            QMessageBox.warning(self.panel, "暂时不能删除对话", str(error))
+            return
+        # 直接交给本地指令处理器，复用确认和写入检查，不把操作画成聊天气泡。
+        self.deleting_session = True
+        view.setEnabled(False)
+        self.panel.dialogue.dispatch(f"删除对话 {number}")
+
+    def receive_page(self, name, data, keyword):
+        if name == "session_removed":
+            rows, records = data
+            in_list = self.panel.sessions_view.isVisible()
+            if records is not None:
+                self.clear_chat_view()
+                self.panel.restore_messages(records)
+            if in_list:
+                self.panel.show_page("sessions", rows)
+            self.reset_after = False
+            return
+        if name == "chat":
+            self.clear_chat_view()
+            self.panel.restore_messages(data)
+        else:
+            self.panel.show_page(name, data, keyword)
+
     def answered(self, text):
+        if self.deleting_session:
+            self.deleting_session = False
+            self.reset_after = False
+            self.panel.sessions_view.setEnabled(True)
+            self.panel.dialogue.answered(self.status_text())
+            if text and not text.startswith("已取消"):
+                QMessageBox.warning(self.panel, "未能删除对话", text)
+            return
         if self.clearing_history is not None:
             self.finish_clear(text)
             self.panel.dialogue.answered(self.status_text())
             return
-        # 只在操作成功时清屏。终端的会话编号不作为 Doro 的回复，其他提示保留。
         notice, separator, rest = text.partition("\n")
-        if notice.startswith("当前对话 ["):
-            self.clear_chat_view()
-            text = rest
-        elif self.reset_after and notice.startswith(("已删除", "已忘记", "已经恢复最初的兴趣")):
+        if self.reset_after and notice.startswith(("已删除", "已忘记", "已经恢复最初的兴趣")):
             self.clear_chat_view()
             if notice.startswith("已删除。当前对话 ["):
                 text = "已删除。" + separator + rest
         self.reset_after = False
         if text.startswith(("可以这样管理长期记忆", "聊天记录管理")):
+            text = text.replace("列出当前对话中的消息编号", "在记录里悬停消息可看编号")
             text = text.replace("再单独输入「确认删除」。其他输入取消。", "再在弹窗中确认删除。")
             text = text.replace("每次删除都要再次输入「确认删除」。其他输入取消。", "每次删除都要在弹窗中确认。")
         self.panel.add(text)
@@ -354,7 +403,9 @@ class Pet(QWidget):
             self.notify("我回复啦")
 
     def confirm(self, preview):
-        if self.clearing_history is not None:
+        if self.deleting_session:
+            confirmed = self.panel.sessions_view.isVisible() and self.panel.confirm_delete(preview)
+        elif self.clearing_history is not None:
             preview += "\n\n只影响当前保存位置。旧目录的副本和备份不会删除。"
             confirmed = self.panel.confirm_delete(preview, parent=self.clearing_history)
         else:
@@ -364,6 +415,10 @@ class Pet(QWidget):
         self.worker.inbox.put("确认删除" if confirmed else "")
 
     def stopped(self, problem):
+        if self.deleting_session:
+            self.deleting_session = False
+            self.panel.sessions_view.setEnabled(True)
+            self.panel.close_page()
         if self.clearing_history is not None:
             self.finish_clear(problem)
         if not problem:
@@ -479,6 +534,8 @@ class Pet(QWidget):
 
     def open_settings(self):
         self.worker.cancel_greeting()
+        # 设置可以从桌宠右键菜单打开，关闭旧快照，避免继续显示已删除的记忆。
+        self.panel.close_page()
         dialog = SettingsDialog(self)
         if dialog.exec():
             self.notify("设置已保存")
@@ -491,9 +548,24 @@ class Pet(QWidget):
         dialog.deleteLater()
 
     def can_greet(self):
-        return (self.proactive and self.connected and self.isVisible() and not self.panel.busy
+        return self.proactive and self.connected and self.is_idle()
+
+    def is_idle(self):
+        return (self.isVisible() and not self.panel.busy
+                and not self.panel.reading_page()
                 and not self.panel.entry.drafting() and not self.panel.dialogue.held
                 and not quiet(beijing_now(), self.rules) and QApplication.activeModalWidget() is None)
+
+    def schedule_thinking(self):
+        self.thinking_timer.stop()
+        # 沿用旧配置里明确选择的本地或暂停模式。默认联网时断线就停，重连后重新计时。
+        if self.thinking_mode == "本地" or (self.thinking_mode == "联网" and self.connected):
+            self.thinking_timer.start(random.randint(12, 28) * 60_000)
+
+    def check_thinking(self):
+        self.schedule_thinking()
+        if self.thinking_timer.isActive() and self.is_idle():
+            self.worker.request_greeting(self.settings.parent, thinking=True)
 
     def check_greeting(self):
         if self.can_greet():
@@ -589,6 +661,7 @@ class Pet(QWidget):
 
     def shutdown(self):
         self.greeting_timer.stop()
+        self.thinking_timer.stop()
         self.panel.dialogue.expiry.stop()
         self.panel.dialogue.wait.stop()
         self.panel.dialogue.end_playback()

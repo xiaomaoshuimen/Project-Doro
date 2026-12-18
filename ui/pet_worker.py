@@ -26,6 +26,7 @@ class ChatWorker(QObject):
     confirm = Signal(str)
     stopped = Signal(str)
     greeting_ready = Signal(object)
+    page_ready = Signal(str, object, str)
     connection_changed = Signal(bool, str)
 
     def __init__(self):
@@ -62,28 +63,31 @@ class ChatWorker(QObject):
         if self.started and not self.closing.is_set():
             self.connection_changed.emit(self.connected, notice)
 
-    def request_greeting(self, root):
+    def request_greeting(self, root, *, thinking=False):
         # UI 线程只负责调度。网络判断期间仍能正常发消息。
-        if self.client is None or self.check_job or self.closing.is_set():
+        if (not thinking and self.client is None) or self.check_job or self.closing.is_set():
             return
         self.check_job = Event()
-        Thread(target=self.check_greeting, args=(self.client, root, self.check_job),
-               daemon=True, name="doro-greeting").start()
+        Thread(target=self.check_greeting, args=(self.client, root, self.check_job, thinking),
+               daemon=True, name="doro-thinking" if thinking else "doro-greeting").start()
 
     def cancel_greeting(self):
         if self.check_job:
             self.check_job.set()
 
-    def check_greeting(self, client, root, job):
-        from core.initiative import check
+    def check_greeting(self, client, root, job, thinking=False):
+        from core import initiative, thinking as idle
         from core.interaction import channel
         from openai import APIConnectionError, APIStatusError
         channel.write = lambda line: None
         draft = None
         try:
-            draft = check(client, root, job.is_set)
+            if thinking:
+                idle.check(client, root, job.is_set)
+            else:
+                draft = initiative.check(client, root, job.is_set)
         except Exception as error:
-            diagnostics.record("greeting", error)
+            diagnostics.record("thoughts" if thinking else "greeting", error)
             link = self.link
             if link and not job.is_set() and isinstance(error, (APIConnectionError, APIStatusError)):
                 link.failed(error, client, silent=True)
@@ -127,6 +131,7 @@ class ChatWorker(QObject):
         from core.interaction import channel
         channel.write = self.lines.append
         channel.reply = self.deliver
+        channel.page = self.page_ready.emit
         channel.read = self.read
         problem = ""
         try:

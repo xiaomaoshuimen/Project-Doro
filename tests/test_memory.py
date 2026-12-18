@@ -97,7 +97,9 @@ class TestMemory(unittest.TestCase):
         path = main.HISTORY_FILE.with_name("personality.json")
         for broken in ("{", "null", '{"style": []}', '{"style":"其他指令"}'):
             path.write_text(broken, encoding="utf8")
-            self.assertIn("活泼调皮", self.chat("查看人格档案"))
+            profile = self.chat("查看人格档案")
+            self.assertIn("温柔、可爱、活泼", profile)
+            self.assertIn("有自己的判断，真诚、体贴，对新事物好奇。", profile)
             self.assertEqual(path.read_text(encoding="utf8"), broken)
         self.assertFalse(main.HISTORY_FILE.exists())
         self.assertFalse(billing.STATS_FILE.exists())

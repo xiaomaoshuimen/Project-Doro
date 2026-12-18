@@ -8,7 +8,7 @@ from dotenv import dotenv_values
 from openai import OpenAI, APITimeoutError, APIConnectionError
 
 from core.interaction import say
-from memory.prompt import build_request, topic_enabled, unpack_with_topic
+from memory.prompt import build_request, idea_mode, topic_enabled, unpack_notes
 from services import config, diagnostics
 from services.storage import DATA_DIR, ROOT
 
@@ -31,14 +31,15 @@ def create_client():
 
 
 def generate_reply(client, history, memory, *, previous=None, first=None, session=None,
-                   settings=None, mood=None, focus=""):
+                   settings=None, mood=None, focus="", expression="", thought=False, pending=""):
     settings = settings or config.load_config(DATA_DIR)
     model = settings["model"]
     # 仅为本次调用调整连接参数，不修改正在供其他线程使用的客户端。
     if any(model[key] != config.DEFAULTS["model"][key] for key in ("timeout", "max_retries")):
         client = client.with_options(timeout=model["timeout"], max_retries=model["max_retries"])
     messages, extract = build_request(history, memory, previous=previous, first=first,
-                                      session=session, mood=mood, focus=focus)
+                                      session=session, mood=mood, focus=focus,
+                                      expression=expression, thought=thought, pending=pending)
     response = client.chat.completions.create(
         model=model["name"],
         messages=messages,
@@ -48,13 +49,19 @@ def generate_reply(client, history, memory, *, previous=None, first=None, sessio
     if not response.choices:
         return None, response.usage, [], None
     choice = response.choices[0]
-    reply, suggestions, reaction, state = unpack_with_topic(choice.message.content, extract)
+    text = history[-1]["content"]
+    mode = idea_mode(text, memory, thought, pending)
+    reply, suggestions, reaction, state, idea = unpack_notes(choice.message.content, extract, mode)
     # 回复被截断时，保留能读的文字和用量，不根据残缺的回复改变心情或记忆。
     if getattr(choice, "finish_reason", None) not in (None, "stop"):
         return reply, response.usage, None, None
     result = reply, response.usage, suggestions, reaction
     # 只采纳这次请求主动征求的建议。未开启时仍从正文中剥离附加标记。
-    if state and topic_enabled(history[-1]["content"], memory):
+    if not topic_enabled(text, memory):
+        return result
+    if idea:
+        return (*result, state, idea)
+    if state:
         return (*result, state)
     return result
 

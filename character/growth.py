@@ -130,7 +130,12 @@ def handle_command(root, message):
             else:
                 interests.reset(data["interests"])
                 data["topics"].clear()
-                say("已经恢复最初的兴趣，话题已清空。" if save(root, data) else "清空失败，原文件已保留。")
+                if save(root, data):
+                    from character import thoughts
+                    thoughts.clear(root, reset_growth=True)
+                    say("已经恢复最初的兴趣，话题与待分享想法已清空，表达习惯已重置。")
+                else:
+                    say("清空失败，原文件已保留。")
         return True
     name = message[4:].lstrip(" ：:").strip()
     if message.startswith(("兴趣详情", "话题详情")) and not name:

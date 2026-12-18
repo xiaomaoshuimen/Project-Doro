@@ -36,6 +36,7 @@ EVENTS = {
     "memory": ("ERROR", "长期记忆读写失败"),
     "growth": ("ERROR", "话题或兴趣读写失败，已跳过本次更新"),
     "emotion": ("ERROR", "情绪记录读写失败，保留原文件"),
+    "thoughts": ("WARNING", "本轮想法未更新，已保留原有记录"),
     "client": ("ERROR", "模型客户端初始化失败"),
     "close": ("WARNING", "关闭客户端失败"),
     "request": ("ERROR", "模型请求失败"),

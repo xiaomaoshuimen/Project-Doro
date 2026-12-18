@@ -254,6 +254,8 @@ class TestConversations(unittest.TestCase):
 
     def test_empty_commands_are_local(self):
         out = self.chat("清空聊天记录", "删除消息 5", "删除最近2轮", "查看聊天记录", "确认删除")
+        self.assertIn("还没有聊天记录", out)
+        self.assertNotIn("共 0 轮", out)
         self.assertNotIn("即将", out)
         self.assertFalse(self.path.exists())
         self.create.assert_not_called()
@@ -309,7 +311,7 @@ class TestConversations(unittest.TestCase):
         self.client.with_options.assert_called_once_with(timeout=31, max_retries=0)
         sent = str(request.call_args.kwargs["messages"])
         self.assertNotIn("独立直率", sent)
-        self.assertIn("活泼调皮", sent)
+        self.assertIn("温柔、可爱、活泼", sent)
         self.assertIn("第二轮", sent)
         self.assertNotIn("第一轮", sent)
         self.assertIn("第一轮", self.contents())

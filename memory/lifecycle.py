@@ -22,10 +22,15 @@ LIFETIMES = {
     "倾诉": timedelta(hours=12), "待办": timedelta(days=3), "目标": timedelta(days=30),
 }
 
+# 一件事告一段落时，分享成果和明确说不想聊，需要不同的回应。
+RESULT = re.compile(
+    r"猜对了(?![吗么？?])|猜中了(?![吗么？?])|"
+    r"(?<!没)(?:解决了|搞定了|搞好了|弄好了|问题已解决|已经解决)(?![了吗么？?])"
+)
 END = re.compile(
-    r"不猜了|(?:别|不用|不要|不想)再?猜|猜对了(?![吗么？?])|猜中了(?![吗么？?])|不玩了|(?:只是?|就是|刚才是|那是|这是|刚刚是|纯属)"
+    r"不猜了|(?:别|不用|不要|不想)再?猜|不玩了|(?:只是?|就是|刚才是|那是|这是|刚刚是|纯属)"
     r"(?:一个|个|在|为了)?(?:测试(?:词|用例)?(?!报告|失败|结果|环境|数据|代码|功能|人员)|测一下|试试|开玩笑|玩笑)|开个玩笑|测试(?:而已|结束)|"
-    r"(?<!没)(?:解决了|搞定了|搞好了|弄好了|问题已解决|已经解决|已经结束)(?![了吗么？?])|到此为止|翻篇|换个话题|"
+    r"(?<!没)已经结束(?![了吗么？?])|到此为止|翻篇|换个话题|"
     r"先不聊|先聊到这|就到这|结束(?:这个)?话题|(?:^|[，。！,\n])(?:算了|没事了|不聊了|不说了)(?:吧|啊)?[呀。！!，,\s]*$"
 )
 PAUSE = re.compile(r"回头再(?:说|聊)|一会儿?再(?:说|聊)|晚点再(?:说|聊)|待会儿?再(?:聊|说)|先放一放|先暂停|之后再聊")
@@ -62,7 +67,7 @@ def category(text):
 
 def signal(text):
     """本地表达始终优先于模型建议。临时停下与明确拒绝继续谈分开处理。"""
-    if END.search(text):
+    if END.search(text) or RESULT.search(text):
         return "结束"
     if PAUSE.search(text):
         return "暂停"
@@ -245,9 +250,16 @@ def relevant_memory(memory, text, profile):
     return dict(memory, items=keep)
 
 
+def sharing_result(text):
+    return (bool(RESULT.search(text)) and not END.search(text) and not PAUSE.search(text)
+            and not topics.silence_requested(text))
+
+
 def cue(text):
     if is_greeting(text):
-        return "这是一句独立的招呼。只自然回应眼前这句，不翻旧话，不催问任何事情的结果。"
+        return "像见到熟悉的人那样，带点见到对方的开心。只回眼前这句，不翻旧话或催问结果。"
+    if sharing_result(text):
+        return "事情有了结果。听听对方的语气，开心就一起庆祝，累了就先陪陪。到这里自然收尾，别再追问。"
     if signal(text) != "活跃":
         return "对方想把刚才的话题放下，简短接住，别追问。若有新内容就聊新内容。"
     return ""

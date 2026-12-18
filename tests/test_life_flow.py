@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from character import personality
 from core import chat, initiative
 from memory import conversations
 from services import billing, config, pricing, storage
@@ -159,3 +160,56 @@ class LifecycleFlowTests(unittest.TestCase):
         self.assert_guess_absent(self.ask("接着猜"))
         self.run_chat("切换对话 1", "清空当前对话", "确认删除")
         self.assert_guess_absent(self.ask("再猜猜"))
+
+    def test_comfort_takes_time_and_recent_words_into_account(self):
+        first = self.ask("我今天好累啊", "辛苦啦，过来抱抱。")
+        self.assertIn("温柔、可爱、活泼", first)
+        self.assertIn("先歇会儿，我陪你", first)
+        self.assertNotIn("今晚就别为难自己", first)
+        self.ask("累坏了")
+        system = self.replies.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("不重复安慰", system)
+        self.assertNotIn("过来抱抱", system)
+        self.run_chat("新建对话")
+        self.now.return_value += timedelta(hours=10)
+        night = self.ask("我今天写论文好累啊")
+        self.assertIn("今晚就别为难自己了", night)
+        self.assertNotIn("今晚就别为难自己了", str(chat.load_history()))
+
+    def test_kaomoji_cooldown_does_not_reopen_old_topic(self):
+        with patch("character.personality.random.random", return_value=0):
+            self.assertIn(personality.KAOMOJI, self.ask("嘿嘿，终于搞定了！", "真棒呀 (≧▽≦)"))
+            for text in ("我回来了", "早呀", "你好呀"):
+                prompt = self.ask(text)
+                self.assertIn(personality.PLAIN, prompt)
+                self.assertNotIn("真棒呀", prompt)
+                self.assertNotIn(personality.KAOMOJI, prompt)
+            self.assertIn(personality.KAOMOJI, self.ask("今天心情真好"))
+        with patch("character.personality.random.random", return_value=0.99):
+            self.assertNotIn(personality.KAOMOJI, self.ask("今天真不错"))
+
+    def test_playfulness_respects_boundaries_and_serious_requests(self):
+        with patch("character.personality.random.random", return_value=0):
+            for text in ("不用安慰我，我想静静", "帮我分析这个报错", "先不聊了", "今天我好难过"):
+                with self.subTest(text=text):
+                    self.ask(text)
+                    system = self.replies.call_args.kwargs["messages"][0]["content"]
+                    self.assertIn(personality.PLAIN, system)
+                    self.assertNotIn(personality.KAOMOJI, system)
+                    self.assertNotIn("过来抱抱", system)
+            self.assertIn("一起庆祝", self.ask("代码终于搞定了！"))
+            self.assertNotIn("一起庆祝", self.ask("已经解决了，先不聊了"))
+
+    def test_serious_chat_keeps_her_voice_and_independent_judgment(self):
+        with patch("character.personality.random.random", return_value=0):
+            prompt = self.ask("我们认真聊聊，你觉得我的方案怎么样？")
+            self.assertIn(personality.CORE, prompt)
+            self.assertIn(personality.WORDING, prompt)
+            self.assertIn(personality.DISCUSSION_TONE, prompt)
+            self.assertIn(personality.KAOMOJI, prompt)
+            technical = self.ask("帮我看看这个报错")
+            self.assertIn(personality.DISCUSSION_TONE, technical)
+            self.assertIn("聊正事时也保留亲近可爱", technical)
+            self.assertIn(personality.PLAIN, technical)
+            self.assertNotIn(personality.KAOMOJI, technical)
+            self.assertNotIn(personality.WORDING, str(chat.load_history()))

@@ -2,12 +2,12 @@
 from character.identity import NAME
 from ui.dialogue import Dialogue, MessageEntry
 from PySide6.QtCore import Qt, QRectF, QSize, QTimer, Signal
-from PySide6.QtGui import (QColor, QIcon, QLinearGradient, QPainter, QPainterPath,
-                           QPen, QPixmap, QTextOption)
-from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu,
-                               QMessageBox, QPushButton, QScrollArea, QTextEdit,
-                               QVBoxLayout, QWidget)
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton,
+                               QStackedLayout, QVBoxLayout, QWidget)
+
+from ui.chat_widgets import Bubble, button, icon, message_scroll
+from ui.info_pages import HistoryView, MemoryView, SessionsView, StatsView
 
 
 FLAGS = Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -17,27 +17,6 @@ QMenu::item {padding:7px 24px 7px 14px; border-radius:6px;}
 QMenu::item:selected {background:#eaf3ff; color:#1b5cbb;}
 QMenu::separator {height:1px; margin:5px 7px; background:#e7edf6;}
 """
-
-SHAPES = {
-    "more": '<path d="M5 12h.2 M12 12h.2 M19 12h.2" stroke-width="3.5"/>',
-    "close": '<path d="M6 6l12 12M6 18L18 6"/>',
-    "send": '<path d="M21 3 14 21l-3-8-8-3zM11 13 21 3"/>',
-    "history": '<path d="M3 11v-6m0 6h6M3 11a9 9 0 1 1 2 7M12 7v5l4 2"/>',
-    "memory": '<path d="M12 5Q2 -2 2 10 Q2 14 12 21 Q22 14 22 10 Q22 -2 12 5z"/>',
-    "stats": '<path d="M4 20V11M12 20V4M20 20V8"/>',
-}
-
-
-def icon(name, color="#48658e"):
-    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-           f'fill="none" stroke="{color}" stroke-width="1.9" stroke-linecap="round" '
-           f'stroke-linejoin="round">{SHAPES[name]}</svg>')
-    pix = QPixmap(64, 64)
-    pix.fill(Qt.transparent)
-    painter = QPainter(pix)
-    QSvgRenderer(svg.encode()).render(painter)
-    painter.end()
-    return QIcon(pix)
 
 
 def avatar(sprite, crop):
@@ -57,46 +36,6 @@ def avatar(sprite, crop):
     p.end()
     pix.setDevicePixelRatio(3)
     return pix
-
-
-def button(name, tip, color="#47658d"):
-    item = QPushButton()
-    item.setIcon(icon(name, color))
-    item.setIconSize(QSize(18, 18))
-    item.setFixedSize(32, 32)
-    item.setCursor(Qt.PointingHandCursor)
-    item.setToolTip(tip)
-    item.setAccessibleName(tip)
-    item.setStyleSheet("QPushButton {background:transparent; border:0; border-radius:16px;}"
-                       "QPushButton:hover {background:#eff7ff;}")
-    return item
-
-
-class Bubble(QTextEdit):
-    """只显示纯文本，允许选中复制。长消息跟随外层聊天区滚动。"""
-    def __init__(self, text, mine, limit):
-        super().__init__()
-        self.setReadOnly(True)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setFrameShape(QFrame.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
-        bg, fg = ("#3474ea", "#ffffff") if mine else ("#ffffff", "#243958")
-        self.setStyleSheet(f"QTextEdit {{background:{bg}; color:{fg}; border-radius:14px; "
-                           "font-size:14px; padding:9px 13px;}}")
-        self.document().setDocumentMargin(0)
-        self.setPlainText(text)
-        self.ensurePolished()
-        doc = self.document()
-        doc.setTextWidth(limit - 28)
-        width = min(limit, max(50, int(doc.idealWidth()) + 29))
-        self.setFixedWidth(width)
-        doc.setTextWidth(width - 27)
-        self.setFixedHeight(int(doc.size().height()) + 21)
-
-    def wheelEvent(self, event):
-        event.ignore()
 
 
 def paint_backdrop(p, rect, background):
@@ -128,6 +67,7 @@ def paint_backdrop(p, rect, background):
 
 
 class ChatPanel(QWidget):
+    MAX_BUBBLES = 80
     submitted = Signal(str)
     profile_requested = Signal()
     settings_requested = Signal()
@@ -143,7 +83,18 @@ class ChatPanel(QWidget):
         self.reply_timer = QTimer(self)
         self.reply_timer.setSingleShot(True)
         self.reply_timer.timeout.connect(self.show_next_part)
-        layout = QVBoxLayout(self)
+        self.pages = QStackedLayout(self)
+        self.chat_view = QWidget()
+        self.pages.addWidget(self.chat_view)
+        self.history_view = HistoryView(self)
+        self.memory_view = MemoryView(self)
+        self.stats_view = StatsView(self)
+        self.sessions_view = SessionsView(self)
+        self.info_pages = {"history": self.history_view, "memory": self.memory_view,
+                           "stats": self.stats_view, "sessions": self.sessions_view}
+        for page in self.info_pages.values():
+            self.pages.addWidget(page)
+        layout = QVBoxLayout(self.chat_view)
         layout.setContentsMargins(20, 17, 20, 19)
         layout.setSpacing(10)
 
@@ -178,24 +129,11 @@ class ChatPanel(QWidget):
         header.addWidget(collapse)
         layout.addLayout(header)
 
-        self.scroll = QScrollArea()
-        self.scroll.setFrameShape(QFrame.NoFrame)
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet("""
-            QScrollArea, QWidget#messages {background:transparent;}
-            QScrollBar:vertical {background:transparent; width:5px;}
-            QScrollBar::handle:vertical {background:#cadbf0; min-height:24px; border-radius:2px;}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0px;}
-            QScrollBar::add-page, QScrollBar::sub-page {background:transparent;}
-        """)
-        area = QWidget()
-        area.setObjectName("messages")
-        self.bubbles = QVBoxLayout(area)
+        self.scroll = message_scroll()
+        self.bubbles = QVBoxLayout(self.scroll.widget())
         self.bubbles.setContentsMargins(1, 6, 5, 5)
         self.bubbles.setSpacing(12)
         self.bubbles.setAlignment(Qt.AlignTop)
-        self.scroll.setWidget(area)
         self.scroll.verticalScrollBar().rangeChanged.connect(self.show_latest)
         layout.addWidget(self.scroll, 1)
 
@@ -265,6 +203,10 @@ class ChatPanel(QWidget):
             p.setPen(QPen(QColor(25, 61, 110, 5), i * 2))
             p.drawRoundedRect(rect.translated(0, 1), 23, 23)
         paint_backdrop(p, rect, self.background)
+        if self.background is not None and self.reading_page():
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(239, 247, 255, 219))
+            p.drawRoundedRect(rect, 23, 23)
         p.setPen(QPen(QColor(255, 255, 255, 180), 1))
         p.drawLine(22, 71, self.width() - 22, 71)
         p.setPen(Qt.NoPen)
@@ -326,6 +268,7 @@ class ChatPanel(QWidget):
             self.show_next_part()
 
     def hideEvent(self, event):
+        self.close_page()
         self.finish_reply()
         super().hideEvent(event)
 
@@ -336,12 +279,13 @@ class ChatPanel(QWidget):
         self.finish_reply()
         self.add_bubble(text, mine)
 
-    def add_bubble(self, text, mine=False):
+    def add_bubble(self, text, mine=False, *, scroll=True):
         bubble = Bubble(text, mine, self.width() - 86)
         self.bubbles.addWidget(bubble, 0, Qt.AlignRight if mine else Qt.AlignLeft)
-        while self.bubbles.count() > 80:
+        while self.bubbles.count() > self.MAX_BUBBLES:
             self.bubbles.takeAt(0).widget().deleteLater()
-        QTimer.singleShot(0, self.show_latest)
+        if scroll:
+            QTimer.singleShot(0, self.show_latest)
 
     def show_latest(self):
         if self.bubbles.count():
@@ -350,12 +294,50 @@ class ChatPanel(QWidget):
             bar.setValue(min(bar.maximum(), max(0, last.y() - 6)))
 
     def clear_messages(self):
+        self.close_page()
         self.dialogue.end_playback()
         while self.bubbles.count():
-            self.bubbles.takeAt(0).widget().deleteLater()
+            old = self.bubbles.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+
+    def restore_messages(self, records):
+        """切回旧对话只恢复最近的气泡。完整内容仍可在聊天记录里翻阅。"""
+        for record in records[-self.MAX_BUBBLES:]:
+            self.add_bubble(record["content"], record["role"] == "user", scroll=False)
+        QTimer.singleShot(0, self.show_latest)
+
+    def reading_page(self):
+        return self.pages.currentWidget() != self.chat_view
+
+    def show_history(self, records):
+        self.show_page("history", records)
+
+    def show_page(self, name, data, keyword=""):
+        if not self.isVisible():
+            return
+        if self.reading_page():
+            self.pages.currentWidget().clear()
+        page = self.info_pages[name]
+        # 先依据聊天窗口的实际宽度排好气泡，再一次切换，避免闪出上次的数据。
+        page.resize(self.chat_view.size())
+        page.display(data, keyword)
+        self.pages.setCurrentWidget(page)
+        page.back.setFocus()
+        self.update()
+
+    def close_page(self):
+        if self.reading_page():
+            page = self.pages.currentWidget()
+            self.pages.setCurrentWidget(self.chat_view)
+            page.clear()
+            self.entry.setFocus()
+            self.update()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Escape:
+        if event.key() == Qt.Key_Escape and self.reading_page():
+            self.close_page()
+        elif event.key() == Qt.Key_Escape:
             self.hide()
         else:
             super().keyPressEvent(event)

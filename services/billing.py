@@ -121,11 +121,18 @@ def add_usage(usage, has_usage, cost):
         say("  本次统计未保存，请检查 usage_stats.json 和文件权限。")
 
 
-def show_stats():
+def stats_snapshot():
     try:
-        stats = load_stats()
+        with STATS_LOCK:
+            return load_stats()
     except (OSError, ValueError, InvalidOperation, RecursionError) as error:
         diagnostics.record("usage", error)
+        return None
+
+
+def show_stats():
+    stats = stats_snapshot()
+    if stats is None:
         say(f"{NAME}：无法读取 usage_stats.json，已保留原文件。")
         return
     total = stats["input"] + stats["output"]

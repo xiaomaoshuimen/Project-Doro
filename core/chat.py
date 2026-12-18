@@ -11,7 +11,7 @@ from openai import APIConnectionError, APIStatusError
 from services.billing import record_usage
 from memory import lifecycle
 from memory.conversations import append_turn, commit, current, flatten, load_book, messages, recent_turns
-from character import emotions, growth
+from character import emotions, expression, growth, personality, thoughts
 from character.identity import NAME
 from core.initiative import latest_turn
 from core.interaction import ask, say, deliver, reply_parts
@@ -143,15 +143,23 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
     profile = growth.load(link.root) if memory and memory["mode"] != "暂停" else None
     rows = recent_turns(book, memory, model["context_turns"])
     history, previous = prepare_context(book, memory, rows, message, greeting, now, profile)
-    focus = growth.assess(profile, confirmed_text(message), now, history)
+    text = confirmed_text(message)
+    focus = growth.assess(profile, text, now, history)
     prompt_memory = lifecycle.relevant_memory(memory, message, profile)
-    cue = lifecycle.cue(message) or focus.cue
+    cue = lifecycle.cue(text) or focus.cue
+    # 问候可能不携带历史。只在本地看近三轮是否说过相似的话，不把过滤掉的对话重新发送。
+    closing = lifecycle.signal(text) != "活跃" and not lifecycle.sharing_result(text)
+    tone = personality.reply_tone(text, [row["assistant"] for row in rows[-3:]], now.hour, closing=closing)
+    plan = thoughts.plan(link.root, book, memory, profile, now, rows, text, mood, focus,
+                         settings["thinking"]["mode"])
     price_info = get_current_price(model=model["name"])
     sent = time.monotonic()
     try:
         reply, usage, suggestions, reaction, *hints = generate_reply(
             client, history, prompt_memory, previous=previous, first=session.first_meeting,
-            session=session, settings=settings, mood=mood, focus=cue
+            session=session, settings=settings, mood=mood, focus=cue + tone + plan.style,
+            expression=expression.hint(plan.score, text), thought=plan.propose,
+            pending=plan.candidate["idea"] if plan.candidate else "",
         )
     except (APIConnectionError, APIStatusError) as error:
         diagnostics.record("request", error)
@@ -171,7 +179,7 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
     record_usage(usage, price_info, show_details=show_details)
     cleaned = lifecycle.clean_greeting(reply, message)
     if cleaned != reply:
-        reply, reaction, suggestions = cleaned, None, []
+        reply, reaction, suggestions, hints = cleaned, None, [], []
     # 只有本地计算看得见被筛掉的上一轮，才能正确理解「别再聊这个了」里的「这个」。
     local = history
     if rows and lifecycle.signal(message) == "封存":
@@ -180,7 +188,8 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
     pos = max(book["next_pos"], memory["start"]) if memory else book["next_pos"]
     topic = lifecycle.classify(message, pos, now, before, hints[0] if hints else None)
     turn = PendingTurn(target, local, reply, reply_parts(reply), memory, suggestions,
-                       mood, reaction, profile, focus.importance, sent, received, topic)
+                       mood, reaction, profile, focus.importance, sent, received, topic,
+                       plan=plan, idea=hints[1] if len(hints) > 1 else None)
     return present(turn, link.root, book, session)
 
 
@@ -202,6 +211,8 @@ class PendingTurn:
     topic: lifecycle.Topic
     shown: int = 0
     expires: float = 0
+    plan: thoughts.Plan | None = None
+    idea: dict | None = None
 
 
 def present(turn, root, book, session):
@@ -255,6 +266,8 @@ def present(turn, root, book, session):
         save_suggestions(root / storage.MEMORIES, turn.memory, text, turn.suggestions, start)
     if state not in ("结束", "暂停"):
         growth.learn(root, turn.profile, turn.history, replied_at, turn.reaction)
+    thoughts.finish(root, book, turn.memory, turn.profile, replied_at, turn.plan,
+                    turn.topic, turn.reply, turn.idea)
     return None
 
 
@@ -268,7 +281,8 @@ def close_latest(target, book, root):
     if topic.state not in ("封存", "结束"):
         updated = deepcopy(book)
         current(updated)["turns"][-1]["topic"] = dict(topic.note(), state="结束")
-        commit(target, book, updated)
+        if commit(target, book, updated):
+            thoughts.clear(root, closed=topic)
 
 
 def prepare_context(book, memory, rows, message, greeting, now, profile):

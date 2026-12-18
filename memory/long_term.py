@@ -31,7 +31,7 @@ PRIVATE = re.compile(
 )
 
 
-def load_memory(path):
+def load_memory(path, *, notify=True):
     """缺少文件表示首次使用。损坏的文件不能当空文件覆盖。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -58,7 +58,8 @@ def load_memory(path):
         return {"next_id": 1, "mode": "自动", "items": [], "start": 0}
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         diagnostics.record("memory", error)
-        say("  无法读取 memories.json，已保留原文件。本轮不使用长期记忆。")
+        if notify:
+            say("  无法读取 memories.json，已保留原文件。本轮不使用长期记忆。")
         return None
 
 
@@ -126,11 +127,14 @@ def remember(data, text, start, kind="手记", number=None):
 
 
 def save_manual(path, data, text, start, number=None):
+    old_start = data["start"]
     changed, problem = remember(data, text, start, number=number)
     if problem:
         say(f"{NAME}：" + problem)
     elif changed:
-        save_memory(path, data)
+        if save_memory(path, data) and (number is not None or data["start"] != old_start):
+            from character import thoughts
+            thoughts.clear(path.parent)
 
 
 EMPTY_HINT = "还没有长期记忆。可以输入「记住 我喜欢看海」保存一条。"
@@ -196,6 +200,7 @@ def handle_command(path, message, history, start=None):
     if data is None:
         return True
     if message in MODES:
+        clear_pending = MODES[message] != data["mode"]
         if MODES[message] != data["mode"] and "暂停" in (MODES[message], data["mode"]):
             data["start"] = start
         data["mode"] = MODES[message]
@@ -241,10 +246,14 @@ def handle_command(path, message, history, start=None):
                 say(f"{NAME}：无法核对原来的记忆，未删除。请重新查看记忆。")
                 return True
             data["items"].remove(target)
+            clear_pending = True
             # 不再将旧对话交给模型，避免刚删掉的事实从最近 20 条中再次出现。
             data["start"] = start
             result = "已忘记这条记忆，接下来从新对话开始。旧聊天仍保留在本机。"
     if save_memory(path, data):
+        if clear_pending:
+            from character import thoughts
+            thoughts.clear(path.parent)
         say(f"{NAME}：" + result)
     return True
 

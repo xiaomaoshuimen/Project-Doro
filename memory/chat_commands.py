@@ -3,8 +3,8 @@ import re
 from copy import deepcopy
 
 from character.identity import NAME
-from core.interaction import ask, say
-from memory.conversations import commit, current, entries, new_session
+from core.interaction import ask, channel, say
+from memory.conversations import commit, current, entries, messages, new_session
 
 HELP = f"""{NAME}：聊天记录管理
   查看聊天记录          列出当前对话中的消息编号
@@ -16,10 +16,26 @@ HELP = f"""{NAME}：聊天记录管理
   清空全部聊天记录      删除所有会话并新建一个空对话
   每次删除都要再次输入「确认删除」。其他输入取消。长期记忆和用量统计保留。"""
 SPEAKER = {"user": "你", "assistant": NAME}
+SESSION_QUERIES = ("对话列表", "会话列表", "查看对话列表", "查看会话列表", "查看所有对话", "查看所有会话")
 
 
 def label(session):
     return f"[{session['id']}] {session['title']}"
+
+
+def session_summary(item, active):
+    """列表和删除预览共用同一个名称，未命名时用第一句话辨认。"""
+    last = item["turns"][-1] if item["turns"] else {}
+    preview = last.get("assistant") or last.get("user", "")
+    title = item["title"]
+    if title == f"对话 {item['id']}":
+        first = next((turn["user"] for turn in item["turns"] if turn.get("user")), "")
+        title = first or preview or "新对话"
+    return dict(id=item["id"], title=" ".join(title.split()), last=preview, active=item["id"] == active)
+
+
+def session_rows(book):
+    return [session_summary(item, book["active"]) for item in reversed(book["sessions"])]
 
 
 def show_sessions(book):
@@ -30,10 +46,10 @@ def show_sessions(book):
 
 
 def show_history(session):
-    say(f"{NAME}：{label(session)} 的聊天记录，共 {len(session['turns'])} 轮")
     if not session["turns"]:
-        say("  这段对话还没有消息。")
+        say("还没有聊天记录")
         return
+    say(f"{NAME}：{label(session)} 的聊天记录，共 {len(session['turns'])} 轮")
     for number, (turn, role) in enumerate(entries(session), 1):
         say(f"  [{number}] {SPEAKER[role]}：{turn[role]}")
     say("  输入「删除消息 编号」可删除单条，输入「对话帮助」查看其他操作。")
@@ -91,7 +107,7 @@ def handle_chat_command(path, book, message):
     if message == "查看聊天记录":
         show_history(current(book))
         return True
-    if message in ("对话列表", "会话列表", "查看对话列表", "查看会话列表", "查看所有对话", "查看所有会话"):
+    if message in SESSION_QUERIES:
         show_sessions(book)
         return True
     if message.startswith("确认删除"):
@@ -132,7 +148,18 @@ def handle_chat_command(path, book, message):
         if select[1] == "切换":
             updated["active"] = number
         else:
-            description = f"删除整个对话 {label(target)}，共 {len(list(entries(target)))} 条消息"
+            count = sum(1 for _ in entries(target))
+            if hasattr(channel, "page"):
+                row = session_summary(target, book["active"])
+                title = row["title"]
+                if len(title) > 42:
+                    title = title[:42] + "…"
+                which = "当前对话" if row["active"] else "对话"
+                description = f"删除{which}「{title}」"
+                if count:
+                    description += f"及其中的全部 {count} 条消息"
+            else:
+                description = f"删除整个对话 {label(target)}，共 {count} 条消息"
             sessions.remove(target)
             if not sessions:
                 new_session(updated)
@@ -155,11 +182,19 @@ def handle_chat_command(path, book, message):
 
     if description is not None and not confirm_delete(description):
         return True
+    previous = book["active"]
     if commit(path, book, updated):
-        if single:
+        if select and select[1] == "删除" and hasattr(channel, "page"):
+            # None 表示当前聊天不变。空列表表示已切到一段空对话。
+            records = messages(book) if previous != book["active"] else None
+            channel.page("session_removed", (session_rows(book), records), "")
+        elif single:
             say(f"{NAME}：已删除这条消息。请用「查看聊天记录」核对新编号。")
         elif description:
             say(f"{NAME}：已删除。当前对话 {label(current(book))}。")
+        elif hasattr(channel, "page"):
+            # 成功写入后才切换桌面上的消息。新建时会收到空列表。
+            channel.page("chat", messages(book), "")
         else:
             say(f"{NAME}：当前对话 {label(current(book))}。")
     return True

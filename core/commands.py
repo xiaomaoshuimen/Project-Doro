@@ -1,12 +1,13 @@
 """处理聊天窗口和终端共用的指令。指令不进入模型对话或聊天记录。"""
 from services import config, diagnostics, storage
-from services.billing import show_stats
-from memory.chat_commands import handle_chat_command, label
+from services.billing import show_stats, stats_snapshot
+from memory.chat_commands import handle_chat_command, label, session_rows
 from memory import lifecycle
 from memory.conversations import current, get_last_message, messages, recent_turns
-from character import emotions, growth
+from character import emotions, growth, thoughts, reflection
 from character.identity import NAME
-from core.interaction import say
+from core.interaction import channel, say
+from core.turns import page_query
 from memory.long_term import handle_command as handle_memory_command, load_memory
 from character.personality import PROFILE_COMMANDS, profile_text, describe_mood
 from services.price_update import refresh_prices
@@ -73,12 +74,63 @@ def show_settings(root):
     say(f"主动聊天　{'开' if rules['enabled'] else '关'} · 间隔至少 {rules['min_interval_hours']} 小时 · "
         f"每天最多 {rules['daily_limit']} 次 · 预估预算 {rules['daily_budget']:.2f} 元")
     say(f"免打扰　{rules['quiet_start']:02d}:00 至 {rules['quiet_end']:02d}:00（北京时间）")
+    thinking = values["thinking"]
+    say(f"自主思考　{thinking['mode']} · 每天最多 {thinking['daily_limit']} 次 · "
+        f"联网预估预算 {thinking['daily_budget']:.2f} 元，和主动聊天分别计算")
     sync = f"每 {clock['sync_interval_hours']} 小时" if clock["online_sync"] else "关"
     say(f"联网校时　{sync}（重启后生效）")
 
 
+def show_thoughts(message, root, book):
+    now = beijing_now()
+    memory = load_memory(root / storage.MEMORIES)
+    with thoughts.LOCK:
+        try:
+            state = thoughts.load(root, book, memory, growth.load(root, create=False), now)
+        except (OSError, ValueError, RecursionError):
+            say("暂时读不到想法，原文件已保留。")
+            return
+    if message == "查看表达欲":
+        previous = state["previous"]
+        say(f"上次说完后的表达欲 {previous['score']}/100" if previous else "还没有可查看的表达记录。")
+        say(reflection.hint(state["reflection"]) or "表达习惯还在慢慢形成。")
+    elif message == "查看想法":
+        lines = [f"· {item['idea']}" for item in state["items"]]
+        say("待分享的想法\n" + "\n".join(lines) if lines else "暂时没有待分享的想法。")
+    else:
+        rules = config.load_config(root)["thinking"]
+        last = state["attempt"]
+        if not last or not last["at"].startswith(now.date().isoformat()):
+            last = dict(count=0, paid=0, reserved=0)
+        say(f"自主思考 · {rules['mode']}　今天已尝试 {last['count']}/{rules['daily_limit']} 次，"
+            f"其中联网 {last['paid']} 次，预留 {last['reserved']:.4f}/{rules['daily_budget']:.2f} 元。"
+            f"\n待分享 {len(state['items'])} 条。实际用量见「查看统计」。")
+        if not memory or memory["mode"] != "自动":
+            say("需开启自动记忆才会积累想法。")
+
+
+def show_page(query, book, root):
+    """读取一次本地快照。桌宠用结构化数据绘制页面，终端继续用文字指令。"""
+    name, keyword = query
+    if name == "memory":
+        data = load_memory(root / storage.MEMORIES, notify=False)
+    elif name == "stats":
+        data = stats_snapshot()
+    elif book is None:
+        data = None
+    elif name == "history":
+        data = messages(book)
+    else:
+        data = session_rows(book)
+    channel.page(name, data, keyword)
+
+
 def handle_local_command(message, book, session, root, history_file):
     """已处理的指令返回 True，让主循环继续等下一条消息。"""
+    query = page_query(message)
+    if query and hasattr(channel, "page"):
+        show_page(query, book, root)
+        return True
     if message in ("运行诊断", "查看诊断"):
         say(diagnostics.summary(root))
         return True
@@ -101,10 +153,19 @@ def handle_local_command(message, book, session, root, history_file):
             recent = lifecycle.reviewed(rows)[-1][1]
             say(f"最近一轮 · {recent.kind} · {recent.status(beijing_now(), profile)}")
         return True
+    if message in ("查看表达欲", "查看想法", "查看自主思考") and book is not None:
+        show_thoughts(message, root, book)
+        return True
+    if message == "清空想法":
+        from memory.chat_commands import confirm_delete
+        if confirm_delete("清空待分享想法和上次表达记录", kept="长期记忆、心情、表达习惯和用量"):
+            say("已清空想法。" if thoughts.clear(root) else "清空失败，原文件已保留。")
+        return True
     before = current(book) if book is not None else None
     if book is not None and handle_chat_command(history_file, book, message):
         if before != current(book):
             session.reset_streak()
+            thoughts.clear(root)
         return True
 
     if message == "查看设置":

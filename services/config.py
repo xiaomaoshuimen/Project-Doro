@@ -7,6 +7,7 @@ from services import diagnostics, pricing, storage
 
 DEFAULTS = {
     "model": {"name": pricing.MODEL, "context_turns": 10, "timeout": 15, "max_retries": 1},
+    "thinking": {"mode": "联网", "daily_limit": 15, "daily_budget": 0.10},
     "initiative": {
         "enabled": False, "min_interval_hours": 3, "daily_limit": 5, "daily_budget": 0.10,
         "quiet_start": 23, "quiet_end": 8,
@@ -25,6 +26,8 @@ _LOCK = RLock()
 
 
 def _valid(key, value, default):
+    if key == "mode":
+        return value in ("暂停", "本地", "联网")
     if key == "level":
         return isinstance(value, str) and value in diagnostics.LEVELS
     if key == "name":
@@ -51,7 +54,8 @@ def validate_config(raw, issues=None):
             continue
         for key, default in fields.items():
             value = section.get(key, default)
-            if _valid(key, value, default):
+            if _valid(key, value, default) and not (
+                    group == "thinking" and key == "daily_limit" and value > 15):
                 result[group][key] = value
             else:
                 errors.append(f"{group}.{key}")
@@ -64,6 +68,8 @@ def validate_config(raw, issues=None):
     # 费用、模型或免打扰规则异常时，不按猜测在后台发请求。
     if any(e.startswith("initiative") or e in ("model", "model.name") for e in errors):
         rules["enabled"] = False
+    if errors:
+        result["thinking"]["mode"] = "暂停"
     if issues is not None:
         issues.extend(errors)
     return result

@@ -3,6 +3,7 @@ import re
 
 from character.identity import NAME
 from character.personality import PROFILE_COMMANDS
+from memory.chat_commands import SESSION_QUERIES
 from memory.long_term import MODES, command_match
 from time_system.time_chat import time_query
 
@@ -12,9 +13,9 @@ COMMANDS = {
     *PROFILE_COMMANDS, *MODES, "记忆帮助", "再见", "重新连接", "显示用量", "隐藏用量",
     "运行诊断", "查看诊断", "查看设置", "查看价格", "更新价格", "查看统计", "查看费用",
     "查看心情", "查看情绪", "情绪详情", "查看兴趣", "查看话题", "查看话题状态", "清空兴趣和话题",
+    "查看表达欲", "查看想法", "清空想法", "查看自主思考",
     "对话帮助", "聊天记录帮助", "会话帮助", "查看聊天记录", "我刚才说了什么",
-    "对话列表", "会话列表", "查看对话列表", "查看会话列表", "查看所有对话",
-    "查看所有会话", "删除上一轮",
+    *SESSION_QUERIES, "删除上一轮",
 }
 PREFIXES = (
     "确认删除", "删除消息", "删除第", "删除记录", "删除聊天记录", "删除最近",
@@ -103,9 +104,23 @@ def playback(text: str, energy: float = 0, importance: float = 50) -> str:
     return "slow"
 
 
+def page_query(text: str):
+    """返回只读页面名和检索词。界面和聊天线程共用一处判断。"""
+    if text == "查看聊天记录":
+        return "history", ""
+    if text in SESSION_QUERIES:
+        return "sessions", ""
+    if text in ("查看统计", "查看费用"):
+        return "stats", ""
+    match = command_match(text)
+    if match and match[1] == "查看记忆":
+        return "memory", match[2]
+    return None
+
+
 def is_query(text: str) -> bool:
     """这些只读指令既不切换会话，也不修改记录，可以插在两次发送之间。"""
     return ("\n" not in text and is_local(text)
-            and (text.startswith(("查看", "兴趣详情", "话题详情", "情绪详情"))
-                 or text in ("我刚才说了什么", "运行诊断", "对话列表", "会话列表")
+            and (page_query(text) is not None or text.startswith(("查看", "兴趣详情", "话题详情", "情绪详情"))
+                 or text in ("我刚才说了什么", "运行诊断")
                  or bool(time_query(text))))

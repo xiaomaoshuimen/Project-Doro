@@ -158,6 +158,8 @@ class MemoryPage(QWidget):
         if not long_term.save_memory(self.path, updated):
             raise ValueError("记忆没有保存，请检查磁盘空间和文件权限。")
         self.snapshot = updated
+        from character import thoughts
+        thoughts.clear(self.path.parent)
         self.pet.worker.greeting = None
 
     def save(self):

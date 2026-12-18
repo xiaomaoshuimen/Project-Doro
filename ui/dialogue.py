@@ -142,6 +142,8 @@ class Dialogue(QObject):
             return True
         # 有未发出的聊天时，只允许查询。不能让它跟着会话切换或删除一起走。
         query = turns.is_query(text)
+        # 页面操作不作为用户发言，包括排在当前回复之后的查询。
+        echo = not turns.page_query(text) and not text.startswith(("新建对话", "新建会话", "切换对话", "切换会话"))
         if self.lines and not query:
             self.panel.set_state("先发完或输入「算了」", True)
             return False
@@ -150,14 +152,14 @@ class Dialogue(QObject):
                 self.panel.set_state("这轮结束后再发指令", True)
                 return False
             # 不提前写入工作线程队列，防止查询被当成二次确认的答案。
-            self.panel.add_bubble(text, mine=True)
+            if echo:
+                self.panel.add_bubble(text, mine=True)
             self.deferred = text
             return True
         if not query:
             self.held = False
             self.paused_input = ""
-        # 新建和切换是界面操作，等待本机写入时也不要闪出一条命令气泡。
-        if not text.startswith(("新建对话", "新建会话", "切换对话", "切换会话")):
+        if echo:
             self.panel.add_bubble(text, mine=True)
         self.dispatch(text)
         return True

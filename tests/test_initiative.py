@@ -51,6 +51,8 @@ class InitiativeTests(unittest.TestCase):
         self.assertNotIn("安静温柔", sent)
         self.assertIn(personality.DEFAULT_STYLE, sent)
         self.assertIn(personality.VOICE, sent)
+        self.assertIn(personality.CORE, sent)
+        self.assertIn(personality.WORDING, sent)
         self.assertNotIn(personality.TONE_EXAMPLE, sent)
         self.assertIn("最新的话", sent)
         self.assertNotIn("以前的话", sent)

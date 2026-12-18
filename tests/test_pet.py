@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QContextMenuEvent, QFont, QFontDatabase, QIcon, QMovie
+from PySide6.QtGui import QContextMenuEvent, QFont, QFontDatabase, QIcon, QInputMethodEvent, QMovie
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QMenu, QMessageBox, QPushButton
 
 from services import billing, config, diagnostics
 from core import chat as main
@@ -22,6 +22,7 @@ from ui.personality_ui import DiagnosticsDialog
 from ui.settings.window import SettingsDialog, MODULES
 from services import history_store
 from ui.pet_worker import ChatWorker
+from ui.pet_ui import Bubble
 
 
 class TestPet(unittest.TestCase):
@@ -361,6 +362,127 @@ class TestPet(unittest.TestCase):
             self.assertFalse(pet.read_settings(self.pet.settings).get("proactive"))
         self.model.assert_not_called()
 
+    def test_online_thinking_starts_independently_without_prompts(self):
+        with patch.object(QMessageBox, "question") as confirm:
+            self.start()
+            confirm.assert_not_called()
+        self.assertTrue(self.pet.connected)
+        self.assertEqual(config.load_config(self.root)["thinking"]["mode"], "联网")
+        self.assertFalse(self.pet.proactive)
+        self.assertFalse(self.pet.greeting_timer.isActive())
+        timer = self.pet.thinking_timer
+        self.assertTrue(timer.isSingleShot() and timer.isActive())
+        self.assertIn(timer.interval(), range(12 * 60_000, 29 * 60_000, 60_000))
+        before = self.bubble_texts()
+        with patch("ui.desktop.random.randint", return_value=28) as interval, \
+                patch("ui.desktop.quiet", return_value=False), patch("core.thinking.check") as think:
+            timer.stop()
+            timer.timeout.emit()
+            self.wait(lambda: self.worker.check_job is None)
+            interval.assert_called_once_with(12, 28)
+            self.assertEqual(timer.interval(), 28 * 60_000)
+            self.assertTrue(timer.isActive())
+            think.assert_called_once()
+            self.assertEqual(think.call_args.args[:2], (self.worker.client, self.root))
+        self.assertEqual(self.bubble_texts(), before)
+        self.assertFalse(self.pet.unread)
+        self.model.assert_not_called()
+
+    def test_online_thinking_stops_offline_and_restarts_on_reconnect(self):
+        with patch.object(main, "create_client", return_value=None):
+            self.start()
+        timer = self.pet.thinking_timer
+        self.assertFalse(timer.isActive())
+        with patch("ui.desktop.quiet", return_value=False), patch.object(self.worker, "request_greeting") as check:
+            timer.timeout.emit()  # 断线前已排入队列的计时信号也不能发请求。
+            self.assertFalse(timer.isActive())
+            check.assert_not_called()
+            with patch("core.model.create_client", return_value=Mock()):
+                self.send("重新连接")
+            self.assertTrue(timer.isActive())
+            check.assert_not_called()
+            with patch("core.model.create_client", return_value=None):
+                self.send("重新连接")
+            self.assertFalse(timer.isActive())
+        self.model.assert_not_called()
+
+    def test_saved_local_and_paused_thinking_settings_are_respected(self):
+        for mode in ("本地", "暂停"):
+            with self.subTest(mode=mode):
+                config.update_option(self.root, "thinking", "mode", mode)
+                other = pet.Pet(ChatWorker(), self.pet.settings)
+                try:
+                    other.ready("", False)
+                    self.assertEqual(other.thinking_timer.isActive(), mode == "本地")
+                    other.connection_changed(True, "")
+                    self.assertEqual(other.thinking_timer.isActive(), mode == "本地")
+                    self.assertEqual(config.load_config(self.root)["thinking"]["mode"], mode)
+                finally:
+                    other.shutdown()
+                    other.panel.deleteLater()
+                    other.deleteLater()
+
+    def test_drafts_and_hiding_cancel_thinking_and_prevent_a_second_job(self):
+        self.start()
+        self.pet.proactive = True
+        before = self.bubble_texts()
+        with patch("ui.desktop.quiet", return_value=False), patch("core.initiative.check") as greet:
+            for action in ("草稿", "输入法", "隐藏"):
+                with self.subTest(action=action):
+                    started, release, stopped = Event(), Event(), Event()
+
+                    def thinking(client, root, cancelled):
+                        started.set()
+                        release.wait(4)
+                        if cancelled():
+                            stopped.set()
+
+                    with patch("core.thinking.check", side_effect=thinking) as check:
+                        self.pet.check_thinking()
+                        try:
+                            self.wait(started.is_set)
+                            job = self.worker.check_job
+                            self.assertTrue(self.pet.can_greet())
+                            self.pet.check_thinking()
+                            self.pet.check_greeting()
+                            self.assertIs(job, self.worker.check_job)
+                            if action == "草稿":
+                                self.panel.entry.setText("正在输入")
+                            elif action == "输入法":
+                                self.app.sendEvent(self.panel.entry, QInputMethodEvent("ni", []))
+                            else:
+                                self.pet.hide()
+                            self.assertTrue(job.is_set())
+                        finally:
+                            release.set()
+                            self.wait(lambda: self.worker.check_job is None)
+                        self.assertTrue(stopped.is_set())
+                        self.pet.check_thinking()
+                        self.assertIsNone(self.worker.check_job)
+                        check.assert_called_once()
+                    self.panel.entry.clear()
+                    self.app.sendEvent(self.panel.entry, QInputMethodEvent())
+            greet.assert_not_called()
+        self.assertEqual(self.bubble_texts(), before)
+        self.assertFalse(self.pet.unread)
+        self.model.assert_not_called()
+
+    def test_thinking_queries_are_hidden_but_work_when_typed_without_model_requests(self):
+        self.start()
+        hidden = {"自主思考", "表达与想法", "查看自主思考", "查看想法", "查看表达欲", "清空想法"}
+        for menu in (self.pet.make_menu(), self.panel.menu):
+            self.assertFalse(hidden.intersection(a.text() for a in menu.actions()))
+        with patch("core.thinking.generate") as generate, patch.object(main, "record_usage") as charge:
+            for cmd, expected in (("查看自主思考", "联网"), ("查看想法", "待分享"), ("查看表达欲", "表达")):
+                self.enter(cmd)
+                self.wait(lambda: not self.panel.busy)
+                self.assertIn(expected, self.bubble_texts()[-1])
+            generate.assert_not_called()
+            charge.assert_not_called()
+        self.worker.client.with_options.assert_not_called()
+        self.model.assert_not_called()
+        self.assertFalse(self.history.exists())
+
     def test_greeting_is_quiet_and_used_once(self):
         self.start()
         self.send("我的问题")
@@ -486,17 +608,381 @@ class TestPet(unittest.TestCase):
         self.assertEqual(self.panel.entry.text(), "还没发的草稿")
         self.assertEqual(self.model.call_count, 1)
         self.assertEqual([r["content"] for r in main.load_history()], ["你好", "收到啦"])
-        self.assertIn("你好", self.send("查看聊天记录"))
+        self.open_history()
+        self.assertEqual(self.history_texts(), ["你好", "收到啦"])
+        self.back_to_chat()
+        self.assertEqual(self.panel.entry.text(), "还没发的草稿")
         self.assertEqual(self.send("新建对话 读书"), "")
         self.assertEqual(self.panel.bubbles.count(), 0)
         self.assertEqual(main.load_history(), [])
-        self.assertEqual(self.send("切换对话 1"), "")
+        self.assertEqual(self.send("切换对话 1"), "收到啦")
+        self.assertEqual(self.bubble_texts(), ["你好", "收到啦"])
+        self.assertEqual(self.panel.entry.text(), "还没发的草稿")
         self.assertIn("你好", self.send("我刚才说了什么"))
         self.assertEqual(self.model.call_count, 1)
 
     def bubble_texts(self):
         bubbles = self.panel.bubbles
         return [bubbles.itemAt(i).widget().toPlainText() for i in range(bubbles.count())]
+
+    def open_history(self):
+        button = next(b for b in self.panel.controls if b.text().strip() == "聊天记录")
+        QTest.mouseClick(button, Qt.LeftButton)
+        self.wait(self.panel.history_view.isVisible)
+
+    def history_texts(self):
+        return [item.toPlainText() for item in self.panel.history_view.findChildren(Bubble)]
+
+    def back_to_chat(self, view=None, *, escape=False):
+        if view is None:
+            view = self.panel.history_view
+        self.assertTrue(view.isVisible())
+        if escape:
+            QTest.keyClick(view, Qt.Key_Escape)
+        else:
+            QTest.mouseClick(view.back, Qt.LeftButton)
+        self.wait(lambda: not view.isVisible())
+        self.assertTrue(self.panel.isVisible())
+        self.assertTrue(self.panel.entry.isVisible())
+
+    def test_empty_history_button_and_typed_command_leave_no_bubbles(self):
+        self.start()
+        for _ in range(6):
+            self.send("新建对话")
+        saved = self.history.read_bytes()
+        view = self.panel.history_view
+        for typed in (False, True):
+            with self.subTest(typed=typed):
+                if typed:
+                    self.enter("查看聊天记录")
+                    self.wait(view.isVisible)
+                else:
+                    self.open_history()
+                self.assertTrue(view.empty.isVisible())
+                self.assertEqual(view.empty.text(), "还没有聊天记录")
+                self.assertEqual(self.history_texts(), [])
+                self.assertEqual(self.bubble_texts(), [])
+                labels = " ".join(label.text() for label in view.findChildren(QLabel) if label.isVisible())
+                self.assertNotRegex(labels, r"\[7\]|对话 7|共 0 轮|这段对话还没有消息")
+                self.back_to_chat(escape=typed)
+                self.assertEqual(self.bubble_texts(), [])
+                self.assertFalse(self.panel.busy)
+                self.assertFalse(self.pet.unread)
+                self.assertEqual(self.history.read_bytes(), saved)
+        self.model.assert_not_called()
+
+    def test_history_menu_shows_only_current_saved_messages_without_replaying_them(self):
+        from memory.conversations import from_old_history, new_session, current
+        book = from_old_history([{"role": "user", "content": "另一段对话"}])
+        new_session(book, "不显示的标题")
+        messages = ["<b>只当作文字</b>", "第一句。\n第二句。", "再见啦"]
+        current(book)["turns"] = [{"pos": 1, "user": messages[0], "assistant": messages[1]},
+                                  {"pos": 3, "assistant": messages[2]}]
+        book["next_pos"] = 5
+        pet.save_json(self.history, book)
+        self.start()
+        saved, before = self.history.read_bytes(), self.bubble_texts()
+        self.panel.entry.setText("还在写的草稿")
+        action = next(a for a in self.panel.menu.actions() if a.text() == "查看聊天记录")
+        action.trigger()
+        view = self.panel.history_view
+        self.wait(view.isVisible)
+        self.assertFalse(view.empty.isVisible())
+        self.assertEqual(self.history_texts(), messages)
+        for number, bubble in enumerate(view.findChildren(Bubble), 1):
+            self.assertTrue(bubble.isReadOnly())
+            self.assertIn(str(number), bubble.toolTip())
+        labels = " ".join(label.text() for label in view.findChildren(QLabel) if label.isVisible())
+        self.assertNotRegex(labels, r"不显示的标题|\[2\]|共 2 轮")
+        self.back_to_chat(escape=True)
+        self.assertEqual(self.panel.entry.text(), "还在写的草稿")
+        self.assertEqual(self.bubble_texts(), before)
+        self.assertEqual(self.history.read_bytes(), saved)
+        self.assertFalse(self.panel.busy)
+        self.assertFalse(self.pet.unread)
+        self.model.assert_not_called()
+
+    def test_history_opens_at_latest_and_loads_older_messages_in_order(self):
+        self.start()
+        view = self.panel.history_view
+        messages = [{"role": "user", "content": f"记录{i}"} for i in range(view.PAGE * 2 + 3)]
+        self.panel.show_history(messages)
+        bar = view.scroll.verticalScrollBar()
+        self.wait(lambda: bar.maximum() > 0 and bar.value() == bar.maximum())
+        for size in (view.PAGE, view.PAGE * 2, len(messages)):
+            rows = [view.rows.itemAt(i).widget().toPlainText() for i in range(1, view.rows.count())]
+            self.assertEqual(rows, [m["content"] for m in messages[-size:]])
+            if size < len(messages):
+                old_max = bar.maximum()
+                bar.setValue(0)
+                QTest.mouseClick(view.earlier, Qt.LeftButton)
+                self.wait(lambda: bar.maximum() > old_max)
+                self.assertLess(bar.value(), bar.maximum() - old_max)
+        self.assertFalse(view.earlier.isVisible())
+        self.back_to_chat()
+        self.assertFalse(view.records)
+        self.model.assert_not_called()
+
+    def page_labels(self, view):
+        return " ".join(label.text() for label in view.findChildren(QLabel) if label.isVisible())
+
+    def memory_texts(self):
+        return [b.toPlainText() for b in self.panel.memory_view.findChildren(Bubble) if b.isVisible()]
+
+    def listed_memories(self):
+        view = self.panel.memory_view
+        before = self.bubble_texts()
+        self.enter("查看记忆")
+        self.wait(lambda: view.isVisible() and not self.panel.dialogue.current)
+        listed = "\n".join([self.page_labels(view), *self.memory_texts()])
+        self.back_to_chat(view)
+        self.assertEqual(self.bubble_texts(), before)
+        return listed
+
+    def test_empty_memory_and_usage_shortcuts_preserve_chat_and_draft(self):
+        self.start()
+        self.panel.entry.setText("不发送的草稿")
+        before = self.bubble_texts()
+        for title, view, empty in (("长期记忆", self.panel.memory_view, "还没有长期记忆"),
+                                   ("用量统计", self.panel.stats_view, "还没有用量记录")):
+            with self.subTest(title=title):
+                button = next(b for b in self.panel.controls if b.text().strip() == title)
+                QTest.mouseClick(button, Qt.LeftButton)
+                self.wait(lambda: view.isVisible() and not self.panel.busy)
+                self.assertTrue(view.empty.isVisible())
+                self.assertEqual(view.empty.text(), empty)
+                self.assertNotRegex(self.page_labels(view), r"共 0 条|本机累计 0 次|¥0")
+                self.back_to_chat(view, escape=True)
+                self.assertEqual(self.panel.entry.text(), "不发送的草稿")
+                self.assertEqual(self.bubble_texts(), before)
+                self.assertFalse(self.pet.unread)
+        self.assertFalse(self.history.exists())
+        self.assertFalse((self.root / "memories.json").exists())
+        self.assertFalse(billing.STATS_FILE.exists())
+        self.model.assert_not_called()
+
+    def test_memory_search_filters_locally_and_starts_fresh_from_menu(self):
+        self.start()
+        path = self.root / "memories.json"
+        texts = ["我喜欢 <b>Python</b>", "我喜欢天文"]
+        items = [dict(id=i, text=t, kind="基础", source="手动", date="2026-01-05")
+                 for i, t in enumerate(texts, 17)]
+        pet.save_json(path, dict(items=items, next_id=19, start=0, mode="自动"))
+        saved, before = path.read_bytes(), self.bubble_texts()
+        view = self.panel.memory_view
+        self.enter("查看记忆 python")
+        self.wait(lambda: view.isVisible() and not self.panel.busy)
+        self.assertEqual(view.search.text(), "python")
+        self.assertEqual(self.memory_texts(), [texts[0]])
+        self.assertNotRegex(self.page_labels(view), r"\[17\]|第 17 条")
+        view.search.setText("天文")
+        self.wait(lambda: self.memory_texts() == [texts[1]])
+        view.search.setText("没有这个关键词")
+        self.wait(view.empty.isVisible)
+        self.assertEqual(view.empty.text(), "没有匹配的记忆")
+        self.assertEqual(self.memory_texts(), [])
+        self.back_to_chat(view)
+        next(a for a in self.panel.menu.actions() if a.text() == "查看记忆").trigger()
+        self.wait(lambda: view.isVisible() and not self.panel.busy)
+        self.assertEqual(view.search.text(), "")
+        self.assertCountEqual(self.memory_texts(), texts)
+        self.back_to_chat(view)
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(self.bubble_texts(), before)
+        self.model.assert_not_called()
+
+    def test_memory_search_includes_older_pages_and_resets_on_reopen(self):
+        self.start()
+        view = self.panel.memory_view
+        items = [dict(id=i, text=f"往事{i:03d}", kind="事件", source="手动", date="2026-01-05")
+                 for i in range(1, view.PAGE + 4)]
+        pet.save_json(self.root / "memories.json", dict(items=items, next_id=len(items) + 1,
+                                                      start=0, mode="手动"))
+        self.enter("Doro，查看记忆")
+        self.wait(lambda: view.isVisible() and not self.panel.busy)
+        self.assertEqual(len(self.memory_texts()), view.PAGE)
+        self.assertTrue(view.more.isVisible())
+        view.search.setText("往事001")
+        self.wait(lambda: self.memory_texts() == ["往事001"])
+        self.assertFalse(view.more.isVisible())
+        view.search.clear()
+        bar = view.scroll.verticalScrollBar()
+        self.wait(lambda: view.more.isVisible() and view.more.height() > 0 and bar.maximum() > 0)
+        bar.setValue(bar.maximum())
+        QTest.mouseClick(view.more, Qt.LeftButton)
+        self.wait(lambda: len(self.memory_texts()) == len(items))
+        self.assertFalse(view.more.isVisible())
+        view.search.setFocus()
+        QTest.keyClick(view.search, Qt.Key_Escape)
+        self.wait(self.panel.entry.isVisible)
+        self.assertEqual(view.items, [])
+        self.assertEqual(view.matches, [])
+        self.enter("查看记忆")
+        self.wait(lambda: view.isVisible() and not self.panel.busy)
+        self.assertEqual(len(self.memory_texts()), view.PAGE)
+        self.assertTrue(view.more.isVisible())
+        self.model.assert_not_called()
+
+    def test_no_price_or_token_data_is_not_shown_as_zero_cost(self):
+        self.start()
+        pet.save_json(billing.STATS_FILE, dict(rounds=1, input=0, output=0, cost="0",
+                                               unpriced=1, missing_usage=1))
+        self.enter("查看费用")
+        view = self.panel.stats_view
+        self.wait(lambda: view.isVisible() and not self.panel.busy)
+        labels = self.page_labels(view)
+        self.assertIn("暂无数据", labels)
+        self.assertIn("暂无估算", labels)
+        self.assertIn("缺少用量数据", labels)
+        self.assertNotIn("¥0", labels)
+        self.model.assert_not_called()
+
+    def test_usage_menu_and_cost_alias_show_real_totals_without_chat_bubbles(self):
+        self.start()
+        pet.save_json(billing.STATS_FILE, dict(rounds=63, input=1724, output=2301, cost="0.00540000",
+                                               unpriced=2, missing_usage=1))
+        saved, before = billing.STATS_FILE.read_bytes(), self.bubble_texts()
+        view = self.panel.stats_view
+        for command in ("查看统计", "查看费用"):
+            with self.subTest(command=command):
+                if command == "查看统计":
+                    next(a for a in self.panel.menu.actions() if a.text() == command).trigger()
+                else:
+                    self.enter(command)
+                self.wait(lambda: view.isVisible() and not self.panel.busy)
+                self.assertFalse(view.empty.isVisible())
+                labels = self.page_labels(view)
+                for number in ("63", "1,724", "2,301", "4,025"):
+                    self.assertIn(number, labels)
+                self.assertRegex(labels, r"¥\s*0\.0054")
+                self.back_to_chat(view)
+                self.assertEqual(self.bubble_texts(), before)
+        self.assertEqual(billing.STATS_FILE.read_bytes(), saved)
+        self.assertFalse(self.history.exists())
+        self.model.assert_not_called()
+
+    def test_damaged_memory_and_usage_show_errors_on_page_and_keep_original_files(self):
+        self.start()
+        before = self.bubble_texts()
+        for cmd, view, path, error in (
+            ("查看记忆", self.panel.memory_view, self.root / "memories.json", "暂时无法读取长期记忆"),
+            ("查看统计", self.panel.stats_view, billing.STATS_FILE, "暂时无法读取用量统计"),
+        ):
+            with self.subTest(command=cmd):
+                path.write_bytes(b"{")
+                self.enter(cmd)
+                self.wait(lambda: view.isVisible() and not self.panel.busy)
+                self.assertTrue(view.empty.isVisible())
+                self.assertEqual(view.empty.text(), error)
+                self.back_to_chat(view)
+                self.assertEqual(self.bubble_texts(), before)
+                self.assertEqual(path.read_bytes(), b"{")
+        self.model.assert_not_called()
+
+    def session_buttons(self):
+        view = self.panel.sessions_view
+        self.wait(lambda: view.isVisible() and not self.panel.busy)
+        return {button.property("session_id"): button for button in view.findChildren(QPushButton)
+                if button.isVisible() and button.property("session_id") is not None}
+
+    def remove_from_list(self, number, *, confirm):
+        button = self.session_buttons()[number]
+        self.assertEqual(button.contextMenuPolicy(), Qt.CustomContextMenu)
+        with patch.object(self.panel, "confirm_delete", return_value=confirm) as ask:
+            center = button.rect().center()
+            event = QContextMenuEvent(QContextMenuEvent.Mouse, center, button.mapToGlobal(center))
+            self.app.sendEvent(button, event)
+            self.wait(lambda: isinstance(self.app.activePopupWidget(), QMenu))
+            menu = self.app.activePopupWidget()
+            action = next(a for a in menu.actions() if a.text() == "删除这段对话")
+            ask.assert_not_called()
+            QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
+            self.wait(lambda: ask.called and not self.panel.busy)
+            ask.assert_called_once()
+        return ask.call_args.args[0]
+
+    def test_session_menu_cancel_and_delete_another_chat_keep_current_draft(self):
+        self.start()
+        self.send("新建对话 读书")
+        self.send("想看一本书")
+        self.send("新建对话 旅行")
+        self.send("周末去海边")
+        self.panel.entry.setText("记得带伞")
+        before, saved = self.bubble_texts(), self.history.read_bytes()
+        self.send("对话列表")
+        preview = self.remove_from_list(2, confirm=False)
+        self.assertIn("读书", preview)
+        self.assertEqual(set(self.session_buttons()), {1, 2, 3})
+        self.assertEqual(self.history.read_bytes(), saved)
+        self.assertEqual(self.bubble_texts(), before)
+        self.remove_from_list(2, confirm=True)
+        self.assertEqual(set(self.session_buttons()), {1, 3})
+        book = main.load_book(self.history)
+        self.assertEqual(book["active"], 3)
+        self.assertEqual([s["id"] for s in book["sessions"]], [1, 3])
+        self.back_to_chat(self.panel.sessions_view)
+        self.assertEqual(self.bubble_texts(), before)
+        self.assertEqual(self.panel.entry.text(), "记得带伞")
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_session_menu_delete_current_restores_remaining_chat_then_creates_empty_one(self):
+        self.start()
+        self.send("看看星星")
+        self.send("新建对话 旅行")
+        self.send("对话列表")
+        self.remove_from_list(2, confirm=True)
+        self.assertEqual(set(self.session_buttons()), {1})
+        self.assertEqual(main.load_book(self.history)["active"], 1)
+        self.assertEqual(self.bubble_texts(), ["看看星星", "收到啦"])
+        self.remove_from_list(1, confirm=True)
+        self.assertEqual(set(self.session_buttons()), {3})
+        self.assertEqual(main.load_book(self.history)["active"], 3)
+        self.assertEqual(main.load_history(), [])
+        self.back_to_chat(self.panel.sessions_view)
+        self.assertEqual(self.bubble_texts(), [])
+        self.model.assert_called_once()
+
+    def test_session_menu_write_failure_keeps_chat_and_session_list(self):
+        self.start()
+        self.send("新建对话 读书")
+        self.send("读什么书好")
+        before, saved = self.bubble_texts(), self.history.read_bytes()
+        self.send("对话列表")
+        with patch("memory.conversations.save_json", side_effect=OSError) as save, \
+                patch.object(QMessageBox, "warning"):
+            self.remove_from_list(2, confirm=True)
+            save.assert_called_once()
+        self.assertEqual(set(self.session_buttons()), {1, 2})
+        self.assertEqual(self.history.read_bytes(), saved)
+        self.assertEqual(self.bubble_texts(), before)
+        self.model.assert_called_once()
+
+    def test_session_menu_does_not_overwrite_changes_made_during_confirmation(self):
+        self.start()
+        self.send("很早以前的话")
+        self.send("新建对话")
+        self.send("对话列表")
+        updated = main.load_book(self.history)
+        updated["sessions"][0]["title"] = "另一个窗口做的修改"
+
+        def confirm(preview):
+            self.assertIn("很早以前的话", preview)
+            pet.save_json(self.history, updated)
+            return True
+
+        button = self.session_buttons()[1]
+        with patch.object(self.panel, "confirm_delete", side_effect=confirm), \
+                patch.object(QMessageBox, "warning") as warning:
+            button.customContextMenuRequested.emit(button.rect().center())
+            self.wait(lambda: isinstance(self.app.activePopupWidget(), QMenu))
+            menu = self.app.activePopupWidget()
+            QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(menu.actions()[0]).center())
+            self.wait(lambda: warning.called and not self.panel.busy)
+        self.assertIn("未保存", warning.call_args.args[2])
+        self.assertEqual(main.load_book(self.history), updated)
+        self.assertEqual(set(self.session_buttons()), {1, 2})
+        self.assertEqual(self.bubble_texts(), [])
+        self.model.assert_called_once()
 
     def test_new_chat_menu_is_silent_and_does_not_send_the_draft(self):
         self.start()
@@ -514,8 +1000,59 @@ class TestPet(unittest.TestCase):
         self.assertFalse(self.pet.unread)
         self.assertFalse(self.pet.hint)
         self.pet.show_panel()
-        self.assertIn("[2] 对话 2", self.send("对话列表"))
+        saved = self.history.read_bytes()
+        next(a for a in self.panel.menu.actions() if a.text() == "对话列表").trigger()
+        buttons = self.session_buttons()
+        self.assertEqual(set(buttons), {1, 2})
+        self.assertIn("2", buttons[2].toolTip())
+        self.assertNotRegex(buttons[2].text(), r"\[2\]|对话\s*2")
+        self.back_to_chat(self.panel.sessions_view, escape=True)
+        self.assertEqual(self.bubble_texts(), [])
+        self.assertEqual(self.panel.entry.text(), "未发送的草稿")
+        self.assertEqual(self.history.read_bytes(), saved)
         self.model.assert_not_called()
+
+    def test_history_session_picker_restores_old_chat_and_continues_in_it(self):
+        self.start()
+        self.send("想去海边")
+        self.send("新建对话 读书")
+        self.assertEqual(self.bubble_texts(), [])
+        self.open_history()
+        self.assertTrue(self.panel.history_view.empty.isVisible())
+        QTest.mouseClick(self.panel.history_view.sessions, Qt.LeftButton)
+        buttons = self.session_buttons()
+        self.assertEqual(set(buttons), {1, 2})
+        self.assertIn("想去海边", buttons[1].text())
+        self.assertIn("读书", buttons[2].text())
+        self.assertEqual(self.bubble_texts(), [])
+        QTest.mouseClick(buttons[1], Qt.LeftButton)
+        self.wait(lambda: self.panel.entry.isVisible() and not self.panel.busy)
+        self.assertEqual(self.bubble_texts(), ["想去海边", "收到啦"])
+        self.assertEqual([r["content"] for r in main.load_history()], self.bubble_texts())
+        self.model.assert_called_once()
+        self.send("想看看日出")
+        self.assertEqual([r["content"] for r in main.load_history()],
+                         ["想去海边", "收到啦", "想看看日出", "收到啦"])
+        self.send("切换会话 2")
+        self.assertEqual(main.load_history(), [])
+        self.assertEqual(self.bubble_texts(), [])
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_switching_from_session_list_preserves_current_chat_on_save_failure(self):
+        self.start()
+        self.send("新建对话 读书")
+        self.send("读什么书好")
+        before, saved = self.bubble_texts(), self.history.read_bytes()
+        self.enter("查看会话列表")
+        buttons = self.session_buttons()
+        self.assertEqual(self.bubble_texts(), before)
+        with patch("memory.conversations.save_json", side_effect=OSError):
+            QTest.mouseClick(buttons[1], Qt.LeftButton)
+            self.wait(lambda: self.panel.entry.isVisible() and not self.panel.busy)
+        self.assertEqual(self.bubble_texts()[:-1], before)
+        self.assertIn("未保存", self.bubble_texts()[-1])
+        self.assertEqual(self.history.read_bytes(), saved)
+        self.model.assert_called_once()
 
     def test_session_errors_keep_bubbles_and_ordinary_replies_are_not_filtered(self):
         self.start()
@@ -560,7 +1097,8 @@ class TestPet(unittest.TestCase):
         self.start()
         self.enter("我跟你说")
         self.enter("查看记忆")
-        self.wait(lambda: not self.panel.dialogue.current)
+        self.wait(lambda: self.panel.memory_view.isVisible() and not self.panel.dialogue.current)
+        self.back_to_chat(self.panel.memory_view)
         self.assertFalse(self.model.called)
         self.enter("新建对话 读书")
         self.assertEqual(self.panel.entry.text(), "新建对话 读书")
@@ -579,7 +1117,10 @@ class TestPet(unittest.TestCase):
         QTest.mouseClick(self.panel.finish, Qt.LeftButton)
         self.wait(lambda: not self.panel.busy)
         self.assertEqual(main.load_history()[-1]["content"], "先说第一句。")
-        self.assertNotIn("最后一句。", self.send("查看聊天记录"))
+        self.open_history()
+        self.assertEqual(self.history_texts(), ["聊聊音乐", "先说第一句。"])
+        self.back_to_chat()
+        self.assertTrue(self.panel.dialogue.held)
         self.assertIn("还没有", self.send("查看话题"))
         self.enter("接着说")
         self.wait(lambda: not self.panel.busy)
@@ -598,7 +1139,7 @@ class TestPet(unittest.TestCase):
         self.wait(lambda: not self.panel.busy)
         self.send("接着说")
         self.assertEqual(main.load_history()[-1]["content"], "噢。")
-        self.assertNotIn("蓝色", self.send("查看记忆"))
+        self.assertNotIn("蓝色", self.listed_memories())
         self.assertNotIn("我也爱蓝色。", self.bubble_texts())
         self.model.assert_called_once()
 
@@ -628,7 +1169,7 @@ class TestPet(unittest.TestCase):
         self.assertEqual([r["content"] for r in main.load_history()],
                          ["我喜欢绘画\n说错了，是音乐", "新答案。"])
         self.assertNotIn("原来的回答。", self.bubble_texts())
-        self.assertNotIn("绘画", self.send("查看记忆"))
+        self.assertNotIn("绘画", self.listed_memories())
         self.assertNotIn("绘画", self.send("查看话题"))
 
     def test_correction_to_next_batch_leaves_original_in_flight(self):
@@ -799,7 +1340,7 @@ class TestPet(unittest.TestCase):
         self.start()
         self.model.return_value = ("你喜欢哪种蓝？", None, [{"kind": "基础", "text": "我喜欢蓝色"}], None)
         self.assertEqual(self.send("我喜欢蓝色"), "你喜欢哪种蓝？")
-        listed = self.send("查看记忆")
+        listed = self.listed_memories()
         self.assertIn("我喜欢蓝色", listed)
         self.assertNotIn("[1]", listed)
         self.model.assert_called_once()
@@ -815,7 +1356,7 @@ class TestPet(unittest.TestCase):
         self.assertEqual(self.panel.bubbles.count(), before + 1)
         self.pet.show_panel()
         self.assertTrue(self.panel.entry.isEnabled())
-        listed = self.send("查看记忆")
+        listed = self.listed_memories()
         self.assertIn("我喜欢看海", listed)
         self.assertNotIn("[1]", listed)
         self.model.assert_not_called()
@@ -836,10 +1377,10 @@ class TestPet(unittest.TestCase):
             self.assertIn("取消", self.send("忘记 天文"))
             self.assertIn("我喜欢天文", memory_confirm.call_args.args[0])
             self.assertNotIn("第 1 条", memory_confirm.call_args.args[0])
-        self.assertIn("天文", self.send("查看记忆"))
+        self.assertIn("天文", self.listed_memories())
         with patch.object(self.panel, "confirm_delete", return_value=True):
             self.assertIn("已忘记", self.send("忘记 天文"))
-        self.assertNotIn("我喜欢天文", self.send("查看记忆"))
+        self.assertNotIn("我喜欢天文", self.listed_memories())
         self.assertEqual(self.model.call_count, 1)
 
     def test_modal_defaults_to_cancel(self):
@@ -856,7 +1397,11 @@ class TestPet(unittest.TestCase):
             self.assertIn("本地模式", self.panel.state.text())
             self.assertIn("配置密钥", self.send("你好"))
             self.assertIn("记忆", self.send("记忆帮助"))
-            self.assertIn("对话", self.send("对话列表"))
+            before = self.bubble_texts()
+            self.enter("对话列表")
+            self.assertEqual(set(self.session_buttons()), {1})
+            self.back_to_chat(self.panel.sessions_view)
+            self.assertEqual(self.bubble_texts(), before)
             self.assertFalse(self.history.exists())
             self.assertFalse(self.model.called)
 
