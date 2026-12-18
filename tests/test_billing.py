@@ -9,10 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import billing
-import main
-import price_update
-import pricing
+from services import billing, config
+from core import chat as main
+from services import price_update
+from services import pricing
+from services.storage import save_json
 
 RATES = {
     "peak": {"cache_hit": 0.04, "cache_miss": 2, "output": 8},
@@ -49,7 +50,7 @@ class TestBilling(unittest.TestCase):
             switch = patch.object(mod, attr, root / filename)
             switch.start()
             self.addCleanup(switch.stop)
-        pricing.save_json(pricing.PRICE_FILE, {pricing.MODEL: RATES})
+        save_json(pricing.PRICE_FILE, {pricing.MODEL: RATES})
         self.now = datetime(2026, 12, 17, 10, tzinfo=pricing.BEIJING)
 
     def test_beijing_time(self):
@@ -85,19 +86,19 @@ class TestBilling(unittest.TestCase):
                 price_update.parse_prices(changed)
 
     def test_updates_and_fallback(self):
-        with patch("price_update.urlopen", return_value=io.BytesIO(sample_page().encode())):
+        with patch("services.price_update.urlopen", return_value=io.BytesIO(sample_page().encode())):
             self.assertTrue(price_update.refresh_prices())
         saved = pricing.CACHE_FILE.read_bytes()
         for err in (ValueError(), OSError()):
-            with patch("price_update.fetch_prices", side_effect=err):
+            with patch("services.price_update.fetch_prices", side_effect=err):
                 self.assertFalse(price_update.refresh_prices())
             self.assertEqual(pricing.CACHE_FILE.read_bytes(), saved)
         pricing.CACHE_FILE.write_text("broken")
         self.assertEqual(pricing.get_current_price(self.now)[0], RATES["peak"])
 
     def test_manual_and_auto_timing(self):
-        with patch("pricing.beijing_now", return_value=self.now), \
-             patch("price_update.fetch_prices", return_value=RATES) as fetch:
+        with patch("services.pricing.beijing_now", return_value=self.now), \
+             patch("services.price_update.fetch_prices", return_value=RATES) as fetch:
             price_update.refresh_prices()
             self.assertEqual(fetch.call_count, 1)
             price_update.refresh_prices()
@@ -126,7 +127,7 @@ class TestBilling(unittest.TestCase):
         answer = SimpleNamespace(message=SimpleNamespace(content="收到"))
         create.return_value = SimpleNamespace(choices=[answer], usage=usage())
         out = io.StringIO()
-        with patch("price_update.fetch_prices", return_value=RATES), redirect_stdout(out):
+        with patch("services.price_update.fetch_prices", return_value=RATES), redirect_stdout(out):
             with patch("builtins.input", side_effect=["查看价格", "更新价格", "你好", "查看统计", "再见"]):
                 main.chat(client)
             with patch("builtins.input", side_effect=["查看费用", "我刚才说了什么", "再见"]):
@@ -145,7 +146,7 @@ class TestBilling(unittest.TestCase):
         answer = SimpleNamespace(message=SimpleNamespace(content="你好呀"))
         create.return_value = SimpleNamespace(choices=[answer], usage=usage())
         out = io.StringIO()
-        with patch("pricing.beijing_now", return_value=self.now), redirect_stdout(out):
+        with patch("services.pricing.beijing_now", return_value=self.now), redirect_stdout(out):
             with patch("builtins.input", side_effect=["你好", "再见"]):
                 main.chat(client)
         self.assertIn("你好呀", out.getvalue())
@@ -205,7 +206,7 @@ class TestBilling(unittest.TestCase):
         answer = SimpleNamespace(message=SimpleNamespace(content="收到"))
         client.chat.completions.create.return_value = SimpleNamespace(choices=[answer], usage=usage())
         out = io.StringIO()
-        with patch("billing.save_json", side_effect=OSError()), redirect_stdout(out):
+        with patch("services.billing.save_json", side_effect=OSError()), redirect_stdout(out):
             with patch("builtins.input", side_effect=["你好", "我刚才说了什么", "再见"]):
                 main.chat(client)
         self.assertEqual(len(main.load_history()), 2)
@@ -219,3 +220,29 @@ class TestBilling(unittest.TestCase):
             billing.record_usage(usage(), pricing.get_current_price(self.now))
         self.assertIn("未保存", out.getvalue())
         self.assertEqual(billing.STATS_FILE.read_text(), "not json")
+
+
+    def test_model_switch_during_request_keeps_original_price_and_separate_cache(self):
+        second = "deepseek-test"
+        high = {k: {field: price * 2 for field, price in rates.items()} for k, rates in RATES.items()}
+        save_json(pricing.PRICE_FILE, {pricing.MODEL: RATES, second: high})
+        client = Mock()
+        answer = SimpleNamespace(message=SimpleNamespace(content="收到"))
+
+        def response(**kwargs):
+            config.update_option(main.HISTORY_FILE.parent, "model", "name", second)
+            return SimpleNamespace(choices=[answer], usage=usage())
+
+        create = client.chat.completions.create
+        create.side_effect = response
+        with patch("services.pricing.beijing_now", return_value=self.now), redirect_stdout(io.StringIO()):
+            with patch("builtins.input", side_effect=["第一句", "第二句", "再见"]):
+                main.chat(client)
+            with patch("services.price_update.fetch_prices", side_effect=[RATES, high]):
+                self.assertTrue(price_update.refresh_prices(pricing.MODEL))
+                self.assertTrue(price_update.refresh_prices(second))
+        self.assertEqual([c.kwargs["model"] for c in create.call_args_list], [pricing.MODEL, second])
+        self.assertEqual(Decimal(billing.load_stats()["cost"]), Decimal("0.02412"))
+        pricing.PRICE_FILE.unlink()
+        self.assertEqual(pricing.load_prices(second)[second], high)
+        self.assertEqual(pricing.load_prices()[pricing.MODEL], RATES)

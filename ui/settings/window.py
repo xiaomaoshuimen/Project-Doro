@@ -1,0 +1,238 @@
+"""设置中心只负责导航、保存和取消。每一页都以桌宠为参数，独立管理自己的预览。"""
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
+                               QPushButton, QVBoxLayout, QWidget)
+
+from character.identity import NAME
+from services import diagnostics
+from ui.settings.appearance import AppearancePage
+from ui.settings.background import BackgroundPage
+from ui.settings.history import HistoryPage
+
+# 标题、说明、图标名、页面。未来添加项目时在这里登记。
+MODULES = (
+    ("聊天背景", "选择聊天窗口的背景图片", "image", BackgroundPage),
+    ("形象大小", "调整桌面上 Doro 的大小", "size", AppearancePage),
+    ("聊天记录", "查看或更改本机保存位置", "folder", HistoryPage),
+)
+
+STYLE = """
+QDialog {background:#f3f7ff;}
+QLabel, QCheckBox {color:#213d68; font-size:14px; background:transparent;}
+QLabel#title {font-size:20px; font-weight:600; color:#152f57;}
+QLabel#note {color:#576d8c; font-size:13px;}
+QLabel#report {background:white; padding:12px; border-radius:11px; font-size:13px;}
+QLabel#value {font-size:16px; color:#245cc4; font-weight:600;}
+QLabel#warning {color:#a24426; font-size:13px;}
+QPlainTextEdit, QComboBox, QLineEdit {color:#193967; background:white; border:1px solid #d1dff5;
+                                   border-radius:8px; padding:7px; font-size:14px;}
+QCheckBox {spacing:8px;}
+QFrame#card {background:white; border:1px solid #dce6f7; border-radius:18px;}
+QPushButton {background:white; border:1px solid #cbdaf1; border-radius:11px; color:#275290;
+             min-height:35px; padding:0 14px; font-size:14px;}
+QPushButton:hover {background:#eaf2ff;}
+QPushButton:focus {border:1px solid #3973da;}
+QPushButton:disabled {color:#8594a9; background:#e8edf5;}
+QPushButton#apply {background:#2864d7; color:white; border:0; font-weight:600; padding:0 25px;}
+QPushButton#apply:hover {background:#1c53b9;}
+QPushButton#apply:disabled {background:#91add9;}
+QPushButton#clear {color:#a83d42; border-color:#f3cecf;}
+QPushButton#clear:hover {background:#fff2f1;}
+QPushButton#row {min-height:82px; background:white; border:1px solid #dfe9fa; border-radius:16px; padding:0;}
+QPushButton#row:hover, QPushButton#row:focus {background:#f9fbff; border-color:#85aff5;}
+QPushButton#row:pressed {background:#e5effe;}
+QSlider::groove:horizontal {height:6px; border-radius:3px; background:#e2ebfa;}
+QSlider::sub-page:horizontal {background:#4682e9; border-radius:3px;}
+QSlider::handle:horizontal {background:white; border:2px solid #3973da; border-radius:9px;
+                              width:14px; height:14px; margin:-6px 0;}
+"""
+
+
+def glyph(kind):
+    """用矢量线条画小图标，避免依赖电脑是否安装了表情字体。"""
+    colors = {"image": ("#e5efff", "#3167ca"), "size": ("#f0eaff", "#7852c9"),
+              "folder": ("#e0f6f3", "#187e78")}
+    bg, fg = colors.get(kind, ("#e8effc", "#52709e"))
+    icon = QPixmap(88, 88)
+    icon.fill(Qt.transparent)
+    icon.setDevicePixelRatio(2)
+    p = QPainter(icon)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(bg))
+    p.drawRoundedRect(QRectF(0, 0, 44, 44), 13, 13)
+    p.setPen(QPen(QColor(fg), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.setBrush(Qt.NoBrush)
+    if kind == "image":
+        p.drawRoundedRect(QRectF(12, 13, 20, 18), 3, 3)
+        p.drawEllipse(QPointF(18, 18), 1.5, 1.5)
+        p.drawPolyline([QPointF(13, 27), QPointF(18, 23), QPointF(21, 26),
+                        QPointF(26, 20), QPointF(32, 26)])
+    elif kind == "size":
+        for angle in (0, 180):
+            p.save()
+            p.translate(22, 22)
+            p.rotate(angle)
+            p.drawLine(2, -2, 9, -9)
+            p.drawLine(2, -9, 9, -9)
+            p.drawLine(9, -2, 9, -9)
+            p.restore()
+    elif kind == "folder":
+        p.drawPolyline([QPointF(11, 19), QPointF(11, 14), QPointF(19, 14),
+                        QPointF(22, 17), QPointF(31, 17), QPointF(31, 20)])
+        p.drawRoundedRect(QRectF(11, 19, 22, 12), 2.5, 2.5)
+    p.end()
+    return icon
+
+
+def module_button(title, detail, kind):
+    button = QPushButton()
+    button.setObjectName("row")
+    button.setAccessibleName(title)
+    button.setAccessibleDescription(detail)
+    button.setAutoDefault(False)
+    button.setCursor(Qt.PointingHandCursor)
+    row = QHBoxLayout(button)
+    row.setContentsMargins(18, 10, 20, 10)
+    row.setSpacing(15)
+    art = QLabel()
+    art.setPixmap(glyph(kind))
+    row.addWidget(art)
+    text = QVBoxLayout()
+    text.setSpacing(3)
+    text.setAlignment(Qt.AlignVCenter)
+    heading = QLabel(title)
+    heading.setStyleSheet("color:#1a355c; font-size:16px; font-weight:600;")
+    text.addWidget(heading)
+    description = QLabel(detail)
+    description.setObjectName("note")
+    text.addWidget(description)
+    row.addLayout(text, 1)
+    arrow = QLabel("›")
+    arrow.setStyleSheet("color:#7990b3; font-size:24px;")
+    row.addWidget(arrow)
+    for label in button.findChildren(QLabel):
+        label.setAttribute(Qt.WA_TransparentForMouseEvents)
+    return button
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, pet):
+        super().__init__(pet)
+        self.pet = pet
+        self.page = None
+        self.setWindowTitle(f"{NAME} · 设置")
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        self.setStyleSheet(STYLE)
+        self.setFixedWidth(484)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(21, 18, 21, 21)
+        layout.setSpacing(15)
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        self.face = QLabel()
+        self.face.setPixmap(pet.panel.face.pixmap().scaled(44, 44, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        head.addWidget(self.face)
+        self.back = QPushButton("‹  返回")
+        self.back.setAutoDefault(False)
+        self.back.clicked.connect(self.go_home)
+        head.addWidget(self.back)
+        self.title = QLabel()
+        self.title.setObjectName("title")
+        head.addWidget(self.title, 1)
+        layout.addLayout(head)
+        self.home = QWidget()
+        rows = QVBoxLayout(self.home)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(11)
+        for title, detail, kind, factory in MODULES:
+            row = module_button(title, detail, kind)
+            row.clicked.connect(lambda checked=False, t=title, f=factory: self.open_page(t, f))
+            rows.addWidget(row)
+        layout.addWidget(self.home)
+        self.card = QFrame()
+        self.card.setObjectName("card")
+        self.content = QVBoxLayout(self.card)
+        self.content.setContentsMargins(18, 16, 18, 16)
+        layout.addWidget(self.card)
+        self.actions = QWidget()
+        buttons = QHBoxLayout(self.actions)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.addStretch()
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        self.apply = QPushButton("保存")
+        self.apply.setObjectName("apply")
+        self.apply.clicked.connect(self.save)
+        buttons.addWidget(self.apply)
+        layout.addWidget(self.actions)
+        self.go_home()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        area = self.pet.screen().availableGeometry()
+        frame = self.frameGeometry()
+        frame.moveCenter(area.center())
+        self.move(frame.topLeft())
+        self.keep_visible()
+
+    def keep_visible(self):
+        # 桌宠常在右下角。子页比首页高，要给保存按钮留出位置。
+        area = self.screen().availableGeometry()
+        frame = self.frameGeometry()
+        x = max(area.left(), min(frame.left(), area.right() + 1 - frame.width()))
+        y = max(area.top(), min(frame.top(), area.bottom() + 1 - frame.height()))
+        self.move(x, y)
+
+    def resize_page(self):
+        self.layout().activate()
+        self.adjustSize()
+        if self.isVisible():
+            self.keep_visible()
+
+    def go_home(self):
+        if self.page:
+            self.page.cancel()
+            self.content.removeWidget(self.page)
+            self.page.hide()
+            self.page.deleteLater()
+            self.page = None
+        self.card.hide()
+        self.actions.hide()
+        self.back.hide()
+        self.face.show()
+        self.home.show()
+        self.title.setText(f"{NAME} 设置")
+        self.resize_page()
+
+    def open_page(self, title, factory):
+        self.page = factory(self.pet)
+        self.page.setMinimumHeight(304)
+        self.content.addWidget(self.page)
+        self.title.setText(title)
+        self.home.hide()
+        self.face.hide()
+        self.back.show()
+        self.card.show()
+        self.actions.show()
+        self.resize_page()
+
+    def save(self):
+        if self.page is None:
+            return
+        try:
+            if self.page.save() is False:
+                return
+        except (ValueError, OSError) as error:
+            diagnostics.record("config_save", error)
+            problem = str(error) if isinstance(error, ValueError) else "请检查文件夹是否可用、磁盘空间和读写权限。"
+            QMessageBox.warning(self, "设置没有保存", problem)
+            return
+        self.accept()
+
+    def reject(self):
+        if self.page:
+            self.page.cancel()
+        super().reject()

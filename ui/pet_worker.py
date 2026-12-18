@@ -1,0 +1,128 @@
+"""一个桌宠对应一个聊天循环。用队列收输入，用 Qt 信号把输出交回界面线程。"""
+from queue import Queue
+from threading import Event, Thread
+
+from character.identity import NAME
+from services import diagnostics
+from PySide6.QtCore import QObject, Signal
+
+
+class ChatWorker(QObject):
+    ready = Signal(str, bool)  # 开场提示、是否已配置 API
+    answered = Signal(str)
+    confirm = Signal(str)
+    stopped = Signal(str)
+    greeting_ready = Signal(object)
+    connection_changed = Signal(bool, str)
+
+    def __init__(self):
+        super().__init__()
+        self.inbox = Queue()
+        self.closing = Event()
+        self.lines = []
+        self.thread = None
+        self.started = False
+        self.connected = False
+        self.last = ""
+        self.client = None
+        self.link = None
+        self.greeting = None
+        self.check_job = None
+
+    def start(self):
+        self.thread = Thread(target=self.run, daemon=True, name="doro-chat")
+        self.thread.start()
+
+    def stop(self):
+        self.closing.set()
+        self.cancel_greeting()
+        self.inbox.put(None)
+        if self.thread:
+            self.thread.join(timeout=1)
+
+    def update_connection(self, link, notice):
+        self.link = link
+        self.connected = link.online
+        self.client = link.client if self.connected else None
+        if not self.connected:
+            self.cancel_greeting()
+        if self.started and not self.closing.is_set():
+            self.connection_changed.emit(self.connected, notice)
+
+    def request_greeting(self, root):
+        # UI 线程只负责调度。网络判断期间仍能正常发消息。
+        if self.client is None or self.check_job or self.closing.is_set():
+            return
+        self.check_job = Event()
+        Thread(target=self.check_greeting, args=(self.client, root, self.check_job),
+               daemon=True, name="doro-greeting").start()
+
+    def cancel_greeting(self):
+        if self.check_job:
+            self.check_job.set()
+
+    def check_greeting(self, client, root, job):
+        from core.initiative import check
+        from core.interaction import channel
+        from openai import APIConnectionError, APIStatusError
+        channel.write = lambda line: None
+        draft = None
+        try:
+            draft = check(client, root, job.is_set)
+        except Exception as error:
+            diagnostics.record("greeting", error)
+            link = self.link
+            if link and not job.is_set() and isinstance(error, (APIConnectionError, APIStatusError)):
+                link.failed(error, client, silent=True)
+        finally:
+            if not self.closing.is_set():
+                self.greeting_ready.emit(draft)
+
+    def take_output(self):
+        text = "\n".join(self.lines).strip()
+        self.lines.clear()
+        return text.removeprefix(f"{NAME}：").lstrip()
+
+    def read(self, confirmation):
+        if self.closing.is_set():
+            raise EOFError
+        output = self.take_output()
+        if confirmation:
+            self.confirm.emit(output)
+        elif not self.started:
+            self.started = True
+            self.ready.emit(output, self.connected)
+        else:
+            self.answered.emit(output)
+        value = self.inbox.get()
+        if value is None or self.closing.is_set():
+            raise EOFError
+        if not confirmation:
+            self.last = value
+        return value
+
+    def run(self):
+        from core.interaction import channel
+        channel.write = self.lines.append
+        channel.read = self.read
+        problem = ""
+        try:
+            from core.chat import chat, chat_client
+            with chat_client() as client:
+                self.client = client
+                self.connected = client is not None
+                try:
+                    chat(client, show_help=False, online_time=True, greeting=lambda: self.greeting,
+                         on_connection=self.update_connection)
+                finally:
+                    self.cancel_greeting()
+                    self.client = None
+                    self.link = None
+            if self.last != "再见":
+                problem = self.take_output()
+        except Exception as error:
+            diagnostics.record("worker", error)
+            problem = f"聊天暂时中断（{type(error).__name__}），请退出 {NAME} 后重新打开。"
+        finally:
+            if not self.closing.is_set():
+                self.stopped.emit(problem)

@@ -8,17 +8,18 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-import billing
-import main
-import memory
-import memory_prompt
+from services import billing
+from core import chat as main
+from memory import long_term as memory
+from memory import prompt as memory_prompt
+from character import personality
 
 
 def response(*quotes, reply="收到啦"):
     suggestions = [{"kind": "基础", "text": text} for text in quotes]
     raw = reply
     if suggestions:
-        raw += "\n<XIYUE_MEMORY>" + json.dumps(suggestions, ensure_ascii=False)
+        raw += "\n<DORO_MEMORY>" + json.dumps(suggestions, ensure_ascii=False)
     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=raw))],
                            usage=SimpleNamespace(prompt_tokens=300, completion_tokens=50,
                                                  prompt_cache_hit_tokens=50, prompt_cache_miss_tokens=250))
@@ -47,9 +48,35 @@ class TestMemory(unittest.TestCase):
     def prompt(self):
         return str(self.create.call_args.kwargs["messages"])
 
+    def test_one_voice_uses_memories_and_ignores_old_presets(self):
+        path = main.HISTORY_FILE.with_name("personality.json")
+        self.chat("记住 我叫小明")
+        before = self.path.read_bytes()
+        for old in ("安静温柔", "独立直率", "自然随和"):
+            path.write_text('{"style":"' + old + '"}', encoding="utf8")
+            self.chat("你好")
+            sent = self.create.call_args.kwargs["messages"]
+            self.assertIn(personality.DEFAULT_STYLE, sent[0]["content"])
+            self.assertIn(personality.VOICE, sent[0]["content"])
+            self.assertNotIn(old, str(sent))
+            self.assertIn("小明", str(sent))
+            self.assertNotIn(personality.DEFAULT_STYLE, main.HISTORY_FILE.read_text(encoding="utf8"))
+        self.assertEqual(self.create.call_count, 3)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_profile_is_local_and_handles_corrupt_choices(self):
+        path = main.HISTORY_FILE.with_name("personality.json")
+        for broken in ("{", "null", '{"style": []}', '{"style":"其他指令"}'):
+            path.write_text(broken, encoding="utf8")
+            self.assertIn("活泼调皮", self.chat("查看人格档案"))
+            self.assertEqual(path.read_text(encoding="utf8"), broken)
+        self.assertFalse(main.HISTORY_FILE.exists())
+        self.assertFalse(billing.STATS_FILE.exists())
+        self.create.assert_not_called()
+
     def test_local_only(self):
         self.client = None
-        self.chat("记住 我喜欢蓝色", "记住：我喜欢蓝色。", "汐月，记住这件事：我喜欢跑步")
+        self.chat("记住 我喜欢蓝色", "记住：我喜欢蓝色。", "Doro，记住这件事：我喜欢跑步")
         self.assertEqual(len(self.items()), 2)
         self.assertEqual(self.items()[0]["source"], "手动")
         out = self.chat("查看记忆 跑步")
@@ -87,7 +114,7 @@ class TestMemory(unittest.TestCase):
     def test_forget_needs_separate_confirmation(self):
         self.chat("记住 我喜欢看海", "记住 我喜欢看书")
         before = self.path.read_bytes()
-        for command in ("忘记 1", "忘记记忆 1", "汐月，忘记：1"):
+        for command in ("忘记 1", "忘记记忆 1", "Doro，忘记：1"):
             for answer in ("", "取消", "确认", "确认删除吗", "查看统计", EOFError(), KeyboardInterrupt()):
                 with self.subTest(command=command, answer=answer):
                     out = self.chat(command, answer)
@@ -125,7 +152,7 @@ class TestMemory(unittest.TestCase):
     def test_forget_write_failure(self):
         self.chat("记住 我喜欢看海")
         before = self.path.read_bytes()
-        with patch("memory.save_json", side_effect=OSError()):
+        with patch("memory.long_term.save_json", side_effect=OSError()):
             out = self.chat("忘记 1", "确认删除")
         self.assertNotIn("已忘记", out)
         self.assertIn("未保存", out)
@@ -143,13 +170,15 @@ class TestMemory(unittest.TestCase):
         history = [{"role": "user", "content": "你好"}]
         auto = memory.load_memory(self.path)
         manual = dict(auto, mode="手动")
-        self.assertEqual(memory_prompt.build_request(history, auto),
-                         memory_prompt.build_request(history, manual))
+        now = memory_prompt.beijing_now()
+        with patch.object(memory_prompt, "beijing_now", return_value=now):
+            self.assertEqual(memory_prompt.build_request(history, auto),
+                             memory_prompt.build_request(history, manual))
         out = self.chat("关闭自动记忆", "开启自动记忆", "你好")
         self.assertEqual(self.create.call_count, 1)
         self.assertNotIn("response_format", self.create.call_args.kwargs)
-        self.assertNotIn("<XIYUE_MEMORY>", self.prompt())
-        self.assertIn("汐月： 你好呀！", out)
+        self.assertNotIn("<DORO_MEMORY>", self.prompt())
+        self.assertIn("Doro： 你好呀！", out)
         self.assertNotIn("没有收到完整回复", out)
         self.assertEqual(main.load_history()[-1]["content"], "你好呀！")
         self.assertEqual(billing.load_stats()["rounds"], 1)
@@ -157,11 +186,11 @@ class TestMemory(unittest.TestCase):
 
     def test_unusable_suggestions_never_hide_good_text(self):
         for extra in ("", "不是 JSON", "{}", "null", '[{"kind":"基础","text":"我喜欢跳舞"', "[1]"):
-            raw = "你平时喜欢跳什么舞？\n<XIYUE_MEMORY>" + extra
+            raw = "你平时喜欢跳什么舞？\n<DORO_MEMORY>" + extra
             self.create.return_value.choices[0].message.content = raw
             out = self.chat("我喜欢跳舞")
             self.assertIn("你平时喜欢跳什么舞？", out)
-            self.assertNotIn("<XIYUE_MEMORY>", out)
+            self.assertNotIn("<DORO_MEMORY>", out)
             self.assertEqual(main.load_history()[-1]["content"], "你平时喜欢跳什么舞？")
             self.assertEqual(self.items(), [])
         self.assertEqual(self.create.call_count, 6)
@@ -169,7 +198,7 @@ class TestMemory(unittest.TestCase):
         self.assertEqual(len(main.load_history()), 12)
 
     def test_no_suggestions_and_normal_json_examples(self):
-        for raw in ("普通的回复", "42", "[1, 2, 3]", '{"name":"汐月"}'):
+        for raw in ("普通的回复", "42", "[1, 2, 3]", '{"name":"Doro"}'):
             self.create.return_value = response(reply=raw)
             self.chat("我在学 Python")
             self.assertEqual(main.load_history()[-1]["content"], raw)
@@ -203,8 +232,8 @@ class TestMemory(unittest.TestCase):
         self.assertIn("自动记忆", out)
         self.assertEqual(self.create.call_count, 1)
         self.assertNotIn("response_format", self.create.call_args.kwargs)
-        self.assertIn("<XIYUE_MEMORY>", self.prompt())
-        self.assertNotIn("<XIYUE_MEMORY>", out)
+        self.assertIn("<DORO_MEMORY>", self.prompt())
+        self.assertNotIn("<DORO_MEMORY>", out)
         self.assertEqual([i["text"] for i in self.items()], ["我叫小明", "我喜欢编程"])
         self.assertEqual(main.load_history()[-1]["content"], "收到啦")
         self.assertEqual(billing.load_stats()["rounds"], 1)
@@ -272,7 +301,7 @@ class TestMemory(unittest.TestCase):
         self.chat("开启自动记忆", "我喜欢什么")
         self.assertIn("樱花", self.prompt())
         self.assertNotIn("response_format", self.create.call_args.kwargs)
-        self.assertIn("<XIYUE_MEMORY>", self.prompt())
+        self.assertIn("<DORO_MEMORY>", self.prompt())
 
     def test_no_silent_overwrite_after_corruption(self):
         self.path.write_text('{"items":42}', encoding="utf8")
@@ -302,7 +331,7 @@ class TestMemory(unittest.TestCase):
 
     def test_io_failure_preserves_chat(self):
         self.create.return_value = response("我喜欢猫")
-        with patch("memory.save_json", side_effect=OSError()):
+        with patch("memory.long_term.save_json", side_effect=OSError()):
             out = self.chat("我喜欢猫")
         self.assertIn("记忆未保存", out)
         self.assertEqual(len(main.load_history()), 2)

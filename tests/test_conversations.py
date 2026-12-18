@@ -8,10 +8,12 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import billing
-import conversations
-import main
-import memory
+from openai import APIStatusError, APITimeoutError
+
+from services import billing, config
+from memory import conversations
+from core import chat as main
+from memory import long_term as memory
 
 
 class TestConversations(unittest.TestCase):
@@ -46,12 +48,65 @@ class TestConversations(unittest.TestCase):
             rows.append({"role": "assistant", "content": f"回答{i}"})
         self.path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf8")
 
+    def test_local_commands_stay_local_without_a_key(self):
+        self.client = None
+        result = self.chat("  ", "查看人格档案", "查看时间", "我刚才说了什么", "你好")
+        self.assertEqual(result.count("配置密钥"), 1)
+        self.assertIn("北京时间", result)
+        self.assertIn("当前对话还没有你说过的话", result)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.memory.exists())
+        self.create.assert_not_called()
+
+    def test_errors_are_explained_and_the_next_message_still_works(self):
+        cases = {401: "API密钥", 402: "账户余额", 429: "发送得太快", 502: "服务器", 404: "404"}
+        request = SimpleNamespace(headers={})
+        failures = [APITimeoutError(request=request)]
+        for code in cases:
+            response = SimpleNamespace(status_code=code, request=request, headers={},
+                                       history=[], next_request=None)
+            failures.append(APIStatusError("模拟失败", response=response, body=None))
+        self.create.side_effect = failures + [self.create.return_value]
+        # 超时、401 和 402 会暂停请求，显式恢复后只发送新输入。
+        steps = []
+        for index in range(len(failures)):
+            steps.append(f"失败的消息{index}")
+            if index < 3:
+                steps.extend(["不会发送", "重新连接"])
+        with patch("core.model.create_client", return_value=self.client) as reconnect:
+            output = self.chat(*steps, "查看时间", "成功的消息")
+        self.assertEqual(reconnect.call_count, 3)
+        self.assertNotIn("不会发送", str(self.create.call_args_list))
+        for text in ["等得有点久", *cases.values()]:
+            self.assertIn(text, output)
+        self.assertEqual(self.create.call_count, len(failures) + 1)
+        self.assertEqual(self.contents(), ["成功的消息", "收到啦"])
+
+    def test_client_and_updater_stop_on_exception(self):
+        stop = Mock()
+        with patch.object(main, "create_client", return_value=self.client), \
+             patch.object(main, "start_auto_update", return_value=stop):
+            with self.assertRaises(RuntimeError):
+                with main.chat_client() as client:
+                    self.assertIs(client, self.client)
+                    raise RuntimeError("模拟聊天意外中断")
+        self.client.close.assert_called_once_with()
+        stop.set.assert_called_once_with()
+
+    def test_no_key_still_stops_the_updater(self):
+        stop = Mock()
+        with patch.object(main, "create_client", return_value=None), \
+             patch.object(main, "start_auto_update", return_value=stop):
+            with main.chat_client() as client:
+                self.assertIsNone(client)
+        stop.set.assert_called_once_with()
+
     def test_old_file_is_not_rewritten_on_view(self):
         self.legacy()
         raw = self.path.read_bytes()
         output = self.chat("查看聊天记录", "对话列表", "对话帮助")
         self.assertIn("[3] 你：问题2", output)
-        self.assertIn("[6] 汐月：回答3", output)
+        self.assertIn("[6] Doro：回答3", output)
         self.assertEqual(self.path.read_bytes(), raw)
         self.chat("新建对话 测试")
         self.assertEqual(self.book()["active"], 2)
@@ -78,7 +133,7 @@ class TestConversations(unittest.TestCase):
         self.legacy()
         output = self.chat("删除消息 5", "确认删除", "查看聊天记录", "我刚才说了什么", "记住这件事")
         self.assertIn("第 5 条（你）「问题3」", output)
-        self.assertIn("[5] 汐月：回答3", output)
+        self.assertIn("[5] Doro：回答3", output)
         self.assertIn("你刚才说的是 问题2", output)
         self.assertEqual(memory.load_memory(self.memory)["items"][0]["text"], "问题2")
         self.assertEqual(self.contents(), ["问题1", "回答1", "问题2", "回答2", "回答3"])
@@ -159,7 +214,7 @@ class TestConversations(unittest.TestCase):
     def test_write_failure_preserves_memory_and_disk(self):
         self.legacy()
         raw = self.path.read_bytes()
-        with patch("conversations.save_json", side_effect=OSError("read-only")):
+        with patch("memory.conversations.save_json", side_effect=OSError("read-only")):
             output = self.chat("删除消息 1", "确认删除", "查看聊天记录", "新建对话 测试", "对话列表")
         self.assertIn("未保存", output)
         self.assertNotIn("已删除", output)
@@ -191,3 +246,23 @@ class TestConversations(unittest.TestCase):
         self.assertNotIn("早先的内容", str(self.create.call_args.kwargs["messages"]))
         self.chat("清空全部聊天记录", "确认删除", "新的开始", "然后呢")
         self.assertIn("新的开始", str(self.create.call_args.kwargs["messages"]))
+
+
+    def test_config_command_is_local_and_new_turn_picks_up_edited_settings(self):
+        result = self.chat("查看设置")
+        self.assertIn("最近 10 轮", result)
+        self.assertFalse(self.path.exists())
+        self.create.assert_not_called()
+        self.chat("第一轮", "第二轮")
+        config.save_config({"model": {"context_turns": 1, "timeout": 31, "max_retries": 0},
+                            "personality": {"initial_style": "独立直率"}}, self.path.parent)
+        request = self.client.with_options.return_value.chat.completions.create
+        request.return_value = self.create.return_value
+        self.chat("第三轮")
+        self.client.with_options.assert_called_once_with(timeout=31, max_retries=0)
+        sent = str(request.call_args.kwargs["messages"])
+        self.assertNotIn("独立直率", sent)
+        self.assertIn("活泼调皮", sent)
+        self.assertIn("第二轮", sent)
+        self.assertNotIn("第一轮", sent)
+        self.assertIn("第一轮", self.contents())

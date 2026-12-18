@@ -12,10 +12,11 @@ __pycache__/
 history*.txt
 history*.json
 memories*.json*
-汐月项目对话记录.*
+*项目对话记录.*
 
 # 临时测试文件
 test.txt
+test.json
 
 # 压缩包
 *.zip
@@ -27,7 +28,15 @@ test.txt
 # 本地价格缓存和累计用量
 prices_cache.json
 usage_stats.json
+time_stats*.json*
 .xiyue-*.tmp
 
-# 桌宠位置、大小与显示偏好
+# 桌宠位置、大小、背景副本和旧版偏好
+chat_background.json
 pet_settings.json
+personality.json
+greeting_stats.json
+
+# 个人数据和历史设计资料留在本机
+/data/
+/docs/archive/
