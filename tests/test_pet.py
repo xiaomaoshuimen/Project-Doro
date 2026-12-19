@@ -10,10 +10,11 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QContextMenuEvent, QFont, QFontDatabase, QFontMetricsF, QIcon, QInputMethodEvent, QMovie
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import (QColor, QContextMenuEvent, QFont, QFontDatabase, QFontMetricsF,
+                           QInputMethodEvent, QMovie, QPixmap)
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QMenu, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QMenu, QMessageBox, QPushButton, QSystemTrayIcon
 
 from services import billing, config, diagnostics
 from core import chat as main
@@ -22,6 +23,7 @@ from character import personality
 from ui.personality_ui import DiagnosticsDialog
 from ui.settings.window import SettingsDialog, MODULES
 from services import history_store
+from tests.look_fixtures import SWING_GIF, make_look_pack
 from ui.pet_worker import ChatWorker
 from ui.pet_ui import Bubble
 
@@ -39,6 +41,8 @@ class TestPet(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(pet, "ASSETS", self.root / "assets"))
+        self.pack = make_look_pack(self.root)
         self.history = self.root / "history.json"
         self.enterContext(patch.object(main, "HISTORY_FILE", self.history))
         self.enterContext(patch.object(billing, "STATS_FILE", self.root / "stats.json"))
@@ -61,6 +65,8 @@ class TestPet(unittest.TestCase):
         self.app.processEvents()
         self.panel.deleteLater()
         self.pet.deleteLater()
+        # Windows 下要先销毁 QMovie，才能清理临时 GIF。
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def wait(self, condition):
         end = time.monotonic() + 4
@@ -103,14 +109,13 @@ class TestPet(unittest.TestCase):
         return labels
 
     def test_desktop_icon_and_sprite(self):
-        self.assertEqual(set(pet.LOOKS), {"doro", "doro_still", "doro_four"})
+        self.assertEqual(list(self.pet.looks), ["doro", "doro_still", "doro_four"])
         self.assertEqual(self.pet.windowTitle(), "Doro")
         self.assertEqual(self.panel.windowTitle(), "和 Doro 聊天")
         self.assertIn("Doro", self.panel.entry.placeholderText())
         self.assertFalse(self.pet.art.isNull())
         self.assertTrue(self.pet.art.hasAlphaChannel())
-        icon = QIcon(str(pet.ICON))
-        self.assertFalse(icon.pixmap(32, 32).isNull())
+        self.assertFalse(self.pet.windowIcon().pixmap(32, 32).isNull())
         self.assertTrue(self.pet.grab().hasAlphaChannel())
 
     def test_cutout_and_live_look_switch(self):
@@ -123,13 +128,13 @@ class TestPet(unittest.TestCase):
         avatar = self.panel.face.pixmap().cacheKey()
         menu = self.pet.make_menu()
         choices = next(a.menu() for a in menu.actions() if a.text() == "切换形象")
-        self.assertEqual(len(choices.actions()), len(pet.LOOKS))
+        self.assertEqual(len(choices.actions()), len(self.pet.looks))
         self.assertEqual([a.text() for a in choices.actions() if a.isChecked()], ["Doro · 摇摆（动态）"])
         next(a for a in choices.actions() if "四脚" in a.text()).trigger()
         self.assertEqual(self.pet.look, "doro_four")
         self.assertEqual(self.pet.geometry().bottom(), bottom)
         self.assertNotEqual(avatar, self.panel.face.pixmap().cacheKey())
-        for key in pet.LOOKS:
+        for key in self.pet.looks:
             self.pet.switch_look(key)
             self.assertTrue(self.pet.art.hasAlphaChannel())
             self.assertEqual(self.pet.art.toImage().pixelColor(0, 0).alpha(), 0)
@@ -165,8 +170,10 @@ class TestPet(unittest.TestCase):
         self.assertEqual(movie.state(), QMovie.Running)
         self.pet.switch_look("doro_still")
         self.assertNotEqual(movie.state(), QMovie.Running)
+        self.assertNotEqual(self.pet.movie.state(), QMovie.Running)
         self.pet.switch_look("doro")
-        self.assertEqual(movie.state(), QMovie.Running)
+        self.assertEqual(self.pet.movie.state(), QMovie.Running)
+        self.wait(lambda: self.pet.movie.currentFrameNumber() > 0)
 
     def test_switching_from_static_to_motion_starts_playback_and_keeps_size(self):
         self.pet.set_size(113)
@@ -234,15 +241,108 @@ class TestPet(unittest.TestCase):
         restarted.shutdown()
         restarted.deleteLater()
 
+    def another_pet(self, prefs):
+        other = pet.Pet(ChatWorker(), prefs)
+        self.addCleanup(other.deleteLater)
+        self.addCleanup(other.panel.deleteLater)
+        self.addCleanup(other.shutdown)
+        return other
+
     def test_missing_image_falls_back(self):
-        with patch.dict(pet.LOOKS, {"doro": ("Doro", self.root / "absent.png", (0, 0, 1), 1)}):
-            other = pet.Pet(ChatWorker(), self.root / "empty.json")
-            self.assertEqual(other.look, "doro_still")
-            other.switch_look("doro")
-            self.assertEqual(other.look, "doro_still")
-            self.assertFalse(other.art.isNull())
-            other.shutdown()
-            other.deleteLater()
+        root = self.root / "missing"
+        pack = make_look_pack(root)
+        (pack / "swing.gif").unlink()
+        prefs = root / "settings.json"
+        pet.save_json(prefs, dict(look="doro", size=113))
+        other = self.another_pet(prefs)
+        self.assertEqual(other.look, "doro_still")
+        self.assertEqual(other.size_name, 113)
+        self.assertNotIn("doro", other.looks)
+        other.switch_look("doro")
+        self.assertEqual(other.look, "doro_still")
+        self.assertFalse(other.art.isNull())
+        other.set_size(125)
+        self.assertEqual(pet.read_settings(prefs)["look"], "doro")
+        other.switch_look("doro_still")
+        self.assertEqual(pet.read_settings(prefs)["look"], "doro_still")
+
+    def test_no_packs_keeps_preference_and_opens_chat_without_an_outfit_menu(self):
+        prefs = self.root / "empty" / "settings.json"
+        pet.save_json(prefs, dict(look="doro_four", size=110))
+        other = self.another_pet(prefs)
+        other.show_panel()
+        self.assertTrue(other.panel.isVisible())
+        self.assertIsNone(other.looks[other.look].path)
+        self.assertNotIn("切换形象", [a.text() for a in other.make_menu().actions()])
+        self.assertFalse(other.art.isNull())
+        self.assertFalse(other.panel.face.pixmap().isNull())
+        self.assertEqual(other.movie.state(), QMovie.NotRunning)
+        other.set_size(85)
+        self.assertEqual(pet.read_settings(prefs)["look"], "doro_four")
+        make_look_pack(prefs.parent)
+        restored = self.another_pet(prefs)
+        self.assertEqual((restored.look, restored.size_name), ("doro_four", 85))
+
+    def add_rain_pack(self):
+        folder = self.root / "characters" / "rain"
+        folder.mkdir()
+        (folder / "drops.gif").write_bytes(SWING_GIF)
+        for name, color in (("face.png", "#12bcde"), ("tray.png", "#ffbb22")):
+            image = QPixmap(32, 32)
+            image.fill(QColor(color))
+            self.assertTrue(image.save(str(folder / name)))
+        look = dict(id="rain", name="雨滴", file="drops.gif", avatar="face.png", icon="tray.png")
+        pet.save_json(folder / "config.json", dict(version=1, name="天气", looks=[look]))
+        return folder
+
+    def test_external_pack_changes_face_and_icons_but_keeps_identity_and_draft(self):
+        self.add_rain_pack()
+        other = self.another_pet(self.root / "extra.json")
+        other.tray = QSystemTrayIcon(other)
+        other.show_panel()
+        other.panel.entry.setText("我还没说完呢")
+        profile = personality.profile_text()
+        other.switch_look("rain")
+        face = other.panel.face.pixmap().toImage()
+        self.assertEqual(face.pixelColor(face.rect().center()).name(), "#12bcde")
+        for icon in (other.windowIcon(), other.panel.windowIcon(), other.tray.icon(), self.app.windowIcon()):
+            self.assertEqual(icon.pixmap(32, 32).toImage().pixelColor(16, 16).name(), "#ffbb22")
+        self.assertEqual(other.panel.entry.text(), "我还没说完呢")
+        self.assertEqual(other.panel.windowTitle(), "和 Doro 聊天")
+        self.assertEqual(personality.profile_text(), profile)
+
+    def test_another_animation_can_pause_and_restore_before_switching_to_still(self):
+        folder = self.add_rain_pack()
+        prefs = self.root / "extra.json"
+        other = self.another_pet(prefs)
+        other.show()
+        choices = next(a.menu() for a in other.make_menu().actions() if a.text() == "切换形象")
+        next(a for a in choices.actions() if a.text() == "天气 · 雨滴（动态）").trigger()
+        self.assertEqual(Path(other.movie.fileName()), folder / "drops.gif")
+        self.wait(lambda: other.movie.currentFrameNumber() > 0)
+        other.toggle_motion()
+        self.assertEqual(other.movie.state(), QMovie.Paused)
+        other.hide()
+        restarted = self.another_pet(prefs)
+        restarted.show()
+        self.assertEqual(restarted.look, "rain")
+        self.assertNotEqual(restarted.movie.state(), QMovie.Running)
+        restarted.toggle_motion()
+        self.assertEqual(restarted.movie.state(), QMovie.Running)
+        restarted.switch_look("doro_four")
+        self.assertEqual(restarted.movie.state(), QMovie.NotRunning)
+        self.assertEqual(restarted.movie.fileName(), "")
+
+    def test_missing_file_after_menu_opens_keeps_the_current_animation(self):
+        menu = self.pet.make_menu()
+        choices = next(a.menu() for a in menu.actions() if a.text() == "切换形象")
+        item = next(a for a in choices.actions() if "四脚" in a.text())
+        (self.pack / "four.png").unlink()
+        item.trigger()
+        self.assertEqual(self.pet.look, "doro")
+        self.assertEqual(self.pet.movie.state(), QMovie.Running)
+        self.assertFalse(self.pet.art.isNull())
+        self.model.assert_not_called()
 
     def test_click_drag_and_preferences(self):
         point = self.pet.rect().center()
@@ -339,7 +439,7 @@ class TestPet(unittest.TestCase):
         bubble = self.pet.hint_bubble
         self.pet.notify(text)
         with patch.object(self.pet, "react"), patch.object(self.pet, "save_settings", return_value=True):
-            for look in pet.LOOKS:
+            for look in self.pet.looks:
                 self.pet.switch_look(look)
                 for scale in (50, 100, 150):
                     with self.subTest(look=look, scale=scale):

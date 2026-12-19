@@ -9,7 +9,7 @@ from openai import OpenAI, APITimeoutError, APIConnectionError
 
 from core.interaction import say
 from memory.prompt import build_request, idea_mode, topic_enabled, unpack_notes
-from services import config, diagnostics
+from services import config, credentials, diagnostics
 from services.storage import DATA_DIR, ROOT
 
 
@@ -17,9 +17,9 @@ BASE_URL = "https://api.deepseek.com"
 
 
 def create_client():
-    api_key = dotenv_values(ROOT / ".env").get("DEEPSEEK_API_KEY")
+    api_key = credentials.decode_key(dotenv_values(ROOT / ".env").get("DEEPSEEK_API_KEY"))
     if not api_key:
-        say("没有读取到 API 密钥，仍可使用本地指令。设置好后输入「重新连接」。")
+        say("还没有可用的密钥。可在桌宠「设置 → 模型连接」里配置，或填好 .env 后输入「重新连接」。")
         return None
 
     return OpenAI(
@@ -182,7 +182,7 @@ class Connection:
         elif self.reason == "network":
             say("还在本地模式，这条消息没有发送。可以输入「重新连接」。")
         elif self.reason == "local":
-            say("请检查 .env 中的配置密钥或查看「运行诊断」，处理后输入「重新连接」。")
+            say("可在桌宠「设置 → 模型连接」里配置密钥，或检查 .env 后输入「重新连接」。")
         return self.online
 
     def failed(self, error, client, *, silent=False):

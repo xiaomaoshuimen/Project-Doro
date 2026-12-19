@@ -5,14 +5,17 @@ import random
 import sys
 from contextlib import closing
 
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, QTimer, Qt
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QMovie, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, QSize, QTimer, Qt
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QMovie, QPainter, QPen
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon, QWidget
 
 from ui.dialogue import OperationReplies
+from ui import looks
+from ui.chat_widgets import icon as chat_icon
 from ui.bubble_flow import BubbleFlow
 from ui.hint_bubble import HintBubble
+from ui.onboarding import HELLO, IntroDialog
 from character.identity import NAME
 from core.initiative import acknowledge, quiet
 from time_system.network_clock import beijing_now
@@ -23,19 +26,12 @@ from ui.settings.awareness import DesktopAwareness
 from ui.settings.appearance import MAXIMUM, install_size_control, sprite_height, valid_size
 from ui.settings.background import load_background
 from ui.settings.window import SettingsDialog
-from services import config, diagnostics
+from services import config, diagnostics, onboarding
 from ui.pet_ui import ChatPanel, FLAGS, MENU_STYLE
 from ui.pet_worker import ChatWorker
 from services.storage import DataSessionError, ASSETS, DATA_DIR, PET_SETTINGS, ROOT, data_session, save_json
 
 
-ICON = ASSETS / "doro-four.ico"
-# 名称、图片、头像裁剪比例（左、上、边长）、立绘相对高度。
-LOOKS = {
-    "doro": (f"{NAME} · 摇摆", ASSETS / "doro-motion.webp", (.15, .079, .62), 1),
-    "doro_still": (f"{NAME} · 歪头", ASSETS / "doro-standing.png", (.108, .098, .675), 1),
-    "doro_four": (f"{NAME} · 四脚", ASSETS / "doro.png", (.045, .09, .64), .76),
-}
 SETTINGS = DATA_DIR / PET_SETTINGS
 
 
@@ -137,15 +133,8 @@ class Pet(QWidget):
         initial, _ = config.initialize(settings.parent, pet_path=settings)
         self.rules = initial["initiative"]
         options = read_settings(settings, current=initial)
-        # 旧版形象或丢失的文件自动回退到首个可用形象。
-        for key in (str(options.get("look", "")), *LOOKS):
-            if key in LOOKS:
-                art = QPixmap(str(LOOKS[key][1]))
-                if not art.isNull():
-                    self.look, self.art = key, art
-                    break
-        else:
-            raise FileNotFoundError("assets 中没有可用的桌宠立绘。")
+        self.looks = looks.discover(ASSETS / "characters", settings.parent / "characters")
+        self.load_initial_look(options.get("look"))
         self.motion = options.get("motion", True) is not False
         self.proactive = options.get("proactive") is True
         self.greeting_timer = QTimer(self)
@@ -157,23 +146,26 @@ class Pet(QWidget):
         self.thinking_mode = initial["thinking"]["mode"]
         self.drag_origin = None
         self.dragged = False
-        self.panel = ChatPanel(self.art, LOOKS[self.look][2])
+        self.panel = ChatPanel(*self.portrait())
         self.panel.menu.pet_bounds = self.frameGeometry
         load_background(self.panel, settings.parent)
         self.tray = None
         self.update_icon()
         self.hint_bubble = HintBubble(self)
         self.pressed_hint = None
-        # 动图自己控制每帧的播放时长。只让桌宠重绘，头像保持静止。
-        self.movie = QMovie(str(LOOKS["doro"][1]), parent=self)
-        self.movie.setCacheMode(QMovie.CacheAll)
+        # 只有正在使用的动态形象需要播放器，头像始终显示静态画面。
+        self.movie = QMovie(parent=self)
         self.movie.frameChanged.connect(self.update)
+        self.set_movie()
         self.reset_after = False
         self.clearing_history = None
         self.deleting_session = False
         self.connected = False
         self.unread = False
         self.worker = worker
+        self.intro = None
+        self.first_action = None
+        self.reconnecting = False
         self.feedback = OperationReplies(self)
         self.awareness = DesktopAwareness(self, initial["awareness"]["enabled"])
         self.bubbles = BubbleFlow(self)
@@ -204,9 +196,46 @@ class Pet(QWidget):
         else:
             self.reset_position(save=False)
 
+    def start(self):
+        """首次见面完成后才启动聊天线程、联网校时和后台思考。"""
+        step = onboarding.begin(self.settings.parent)
+        if step == "done":
+            self.worker.start()
+            return
+
+        self.awareness.timer.stop()
+        self.intro = IntroDialog(self, step)
+        self.intro.accepted.connect(self.finish_intro)
+        self.intro.rejected.connect(lambda: self.notify("点我可以继续哦～"))
+        self.arrival = QPropertyAnimation(self, b"pos", self.intro)
+        self.arrival.setDuration(420)
+        self.arrival.setStartValue(self.pos() + QPoint(0, 15))
+        self.arrival.setEndValue(self.pos())
+        self.arrival.setEasingCurve(QEasingCurve.OutCubic)
+        self.arrival.start()
+        if step == "welcome":
+            self.notify("唔……这里是你的桌面呀？")
+            QTimer.singleShot(1800, self.intro, self.invite)
+        else:
+            self.invite()
+
+    def invite(self):
+        if self.intro and not self.intro.isVisible():
+            self.notify("你好呀，点我认识一下吧～" if self.intro.step == "welcome" else "点我继续上次的设置吧～")
+
+    def finish_intro(self):
+        if self.intro is None:
+            return
+        self.first_action = "hello" if self.intro.send_hello else "local"
+        self.intro.deleteLater()
+        self.intro = None
+        if self.awareness.enabled:
+            self.awareness.timer.start()
+        self.worker.start()
+
     def save_settings(self):
         options = {"x": self.x(), "y": self.y(), "size": self.size_name,
-                   "motion": self.motion, "look": self.look}
+                   "motion": self.motion, "look": self.preferred_look}
         try:
             save_json(self.settings, options)
             return True
@@ -215,27 +244,63 @@ class Pet(QWidget):
             self.notify("设置暂时无法保存")
             return False
 
+    def load_initial_look(self, saved):
+        # 素材暂时丢失时先显示备用形象。拖动或缩放不会覆盖原先选中的 ID。
+        self.preferred_look = saved if isinstance(saved, str) and saved else None
+        for key in dict.fromkeys([self.preferred_look, *self.looks]):
+            if key in self.looks:
+                art = looks.load_art(self.looks[key])
+                if not art.isNull():
+                    self.look, self.art = key, art
+                    self.preferred_look = self.preferred_look or key
+                    return
+        # 没有任何图片时只留一个能打开聊天的入口，不添加可选装扮。
+        backup = looks.Look("_fallback", "聊天", None, (0, 0, 1), .5)
+        self.looks = {backup.key: backup}
+        self.look, self.art = backup.key, chat_icon("chat", "#4285ef").pixmap(64, 64)
+
+    def portrait(self):
+        current = self.looks[self.look]
+        face = looks.load_face(current.avatar)
+        if not face.isNull():
+            return face, (0, 0, 1)
+        return self.art, current.crop
+
+    def set_movie(self):
+        self.movie.stop()
+        current = self.looks[self.look]
+        self.movie.setFileName(str(current.path) if current.animated else "")
+
     def update_icon(self):
-        icon = QIcon(self.panel.face.pixmap())
+        image = looks.load_icon(self.looks[self.look].icon)
+        icon = QIcon(self.panel.face.pixmap() if image.isNull() else image)
+        QApplication.setWindowIcon(icon)
         self.setWindowIcon(icon)
         self.panel.setWindowIcon(icon)
         if self.tray:
             self.tray.setIcon(icon)
 
     def switch_look(self, key):
+        if key not in self.looks:
+            return
+        look = self.looks[key]
         if key == self.look:
-            if key == "doro" and not self.motion:
+            if look.path is not None and key != self.preferred_look:
+                self.preferred_look = key
+                self.save_settings()
+            if look.animated and not self.motion:
                 self.toggle_motion()
             return
-        _, path, crop, _ = LOOKS[key]
-        art = QPixmap(str(path))
+        art = looks.load_art(look)
         if art.isNull():
-            self.notify("找不到这张图片")
+            self.notify("这套形象暂时打不开")
             return
         self.look, self.art = key, art
-        if key == "doro":
+        self.preferred_look = key
+        self.set_movie()
+        if look.animated:
             self.motion = True  # 主动选择动态形象时开始播放，重启仍沿用上次的暂停状态。
-        self.panel.set_avatar(art, crop)
+        self.panel.set_avatar(*self.portrait())
         self.update_icon()
         saved = self.set_size(self.size_name)
         self.sync_motion()
@@ -243,8 +308,12 @@ class Pet(QWidget):
             self.react("appearance")
 
     def dimensions(self, name):
-        height = round(sprite_height(name) * LOOKS[self.look][3])
-        width = round(height * self.art.width() / self.art.height())
+        height = round(sprite_height(name) * self.looks[self.look].scale)
+        width = max(1, round(height * self.art.width() / self.art.height()))
+        area = self.screen().availableGeometry()
+        if width + 18 > area.width() or height + 60 > area.height():
+            bound = QSize(max(1, area.width() - 18), max(1, area.height() - 60))
+            width, height = QSize(width, height).scaled(bound, Qt.KeepAspectRatio).toTuple()
         return QSize(width, height), QSize(max(166, width + 18), height + 60)
 
     def size_preview_bounds(self, area):
@@ -296,6 +365,13 @@ class Pet(QWidget):
         self.unread = False
         self.notify("")
         self.show()
+        if self.intro is not None:
+            self.arrival.stop()
+            if not self.intro.isVisible():
+                self.intro.open()
+            self.intro.raise_()
+            self.intro.activateWindow()
+            return
         self.place_panel(self.screen().availableGeometry())
         self.panel.show()
         self.panel.raise_()
@@ -325,10 +401,18 @@ class Pet(QWidget):
         self.schedule_thinking()
         if self.proactive and connected:
             self.greeting_timer.start()
-        self.panel.add("嘿，我来啦！")
+        action, self.first_action = self.first_action, None
+        if not action:
+            self.panel.add("嘿，我来啦！")
+        elif action == "local":
+            self.panel.add("先在这儿陪你啦～ 想聊天的时候，在「设置 → 模型连接」里找我就好。")
         self.panel.add(opening)
         self.panel.dialogue.answered(self.status_text())
-        if not self.panel.isVisible():
+        if action:
+            self.show_panel()
+            if action == "hello" and connected:
+                self.panel.send(HELLO)
+        elif not self.panel.isVisible():
             self.notify("点我聊天吧")
 
     def connection_changed(self, connected, notice):
@@ -421,6 +505,11 @@ class Pet(QWidget):
             self.panel.show_page(name, data, keyword)
 
     def answered(self, text):
+        if self.reconnecting:
+            self.reconnecting = False
+            self.panel.dialogue.answered(self.status_text())
+            self.notify("连接好啦～" if self.connected else "连接失败，请检查模型设置")
+            return
         if text and time_query(self.panel.dialogue.current) == "同步时间":
             self.panel.dialogue.sync_pending = False  # 指令本身遇到错误，未能启动校时。
         if self.deleting_session:
@@ -484,7 +573,7 @@ class Pet(QWidget):
         mid = self.width() / 2
         p.setPen(Qt.NoPen)
         frame = self.sprite
-        if self.look == "doro" and self.movie.currentFrameNumber() >= 0:
+        if self.looks[self.look].animated and self.movie.currentFrameNumber() >= 0:
             frame = self.movie.currentPixmap()
         w, h = self.sprite_size.width(), self.sprite_size.height()
         p.drawPixmap(round(mid - w / 2), 48, w, h, frame)
@@ -496,7 +585,7 @@ class Pet(QWidget):
 
     def sync_motion(self):
         playing = self.motion and self.isVisible()
-        if self.look == "doro" and playing:
+        if self.looks[self.look].animated and playing:
             self.movie.start()
         elif self.movie.state() == QMovie.Running:
             self.movie.setPaused(True)
@@ -510,11 +599,11 @@ class Pet(QWidget):
         self.awareness.activity.reset()
         if self.awareness.enabled:
             self.worker.contact = False
-        self.movie.setPaused(True)
+        self.sync_motion()
         self.panel.hide()
 
     def toggle_motion(self):
-        if self.look != "doro":
+        if not self.looks[self.look].animated:
             return
         self.motion = not self.motion
         self.sync_motion()
@@ -524,6 +613,8 @@ class Pet(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            if self.intro:
+                self.arrival.stop()
             self.pressed_hint = None
             if self.hint_bubble.hit(event.position()):
                 self.pressed_hint = (self.hint, self.bubbles.visible)
@@ -662,20 +753,28 @@ class Pet(QWidget):
     def make_menu(self):
         menu = QMenu(self)
         menu.setStyleSheet(MENU_STYLE)
+        if self.intro is not None:
+            menu.addAction("继续初次设置", self.show_panel)
+            menu.addAction("回到右下角", self.home)
+            menu.addAction(f"退出 {NAME}", QApplication.quit)
+            return menu
         menu.addAction(f"和 {NAME} 聊天", self.show_panel)
-        looks = SideMenu("切换形象", menu)
-        menu.addMenu(looks)
-        for key, (name, path, _, _) in LOOKS.items():
-            kind = "动态" if key == "doro" else "静态"
-            action = looks.addAction(f"{name}（{kind}）")
+        outfits = SideMenu("切换形象", menu)
+        for key, look in self.looks.items():
+            if look.path is None:
+                continue
+            kind = "动态" if look.animated else "静态"
+            action = outfits.addAction(f"{look.label.replace('&', '&&')}（{kind}）")
             action.setCheckable(True)
             action.setChecked(self.look == key)
-            action.setEnabled(path.is_file())
+            action.setEnabled(look.path.is_file())
             action.triggered.connect(lambda checked, selected=key: self.switch_look(selected))
+        if not outfits.isEmpty():
+            menu.addMenu(outfits)
         menu.size_menu = SideMenu("调整大小", menu)
         menu.addMenu(menu.size_menu)
         install_size_control(menu.size_menu, self)
-        if self.look == "doro":
+        if self.looks[self.look].animated:
             menu.addAction("暂停动画" if self.motion else "恢复动画", self.toggle_motion)
         menu.addAction("设置", self.open_settings)
         menu.addSeparator()
@@ -699,6 +798,10 @@ class Pet(QWidget):
 
     def contextMenuEvent(self, event):
         menu = self.make_menu()
+        if self.intro is not None:
+            menu.exec(event.globalPos())
+            menu.deleteLater()
+            return
         menu.ensurePolished()
         click = event.globalPos()
         screen = QGuiApplication.screenAt(click) or self.screen()
@@ -733,6 +836,8 @@ class Pet(QWidget):
         QApplication.quit()
 
     def shutdown(self):
+        if self.intro is not None:
+            self.intro.reject()
         self.bubbles.clear()
         self.feedback.stop()
         self.awareness.timer.stop()
@@ -742,6 +847,7 @@ class Pet(QWidget):
         self.panel.dialogue.wait.stop()
         self.panel.dialogue.end_playback()
         self.movie.stop()
+        self.movie.setFileName("")
         self.worker.stop()
         if self.tray:
             self.tray.hide()
@@ -773,7 +879,6 @@ def main():
     app.setApplicationName(NAME)
     app.setFont(QFont("Microsoft YaHei UI", 10))
     app.setStyle("Fusion")
-    app.setWindowIcon(QIcon(str(ICON)))
     try:
         server = single_instance(app)
         if server is None:
@@ -803,5 +908,5 @@ def run_desktop(app, server):
     app.screenRemoved.connect(lambda screen: pet.move_with_panel(pet.pos()))
     pet.show()
     pet.install_tray()
-    pet.worker.start()
+    pet.start()
     return app.exec()

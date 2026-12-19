@@ -79,6 +79,8 @@ def normalized(text):
 
 def profile_key(text):
     """只有明确且通常唯一的资料才允许自动替换，多个爱好可以共存。"""
+    if re.fullmatch(r"我希望你叫我[\w· -]{1,24}", text):
+        return "名字"
     if re.fullmatch(r"(?:我叫|我的名字是|我改名叫)[\w·-]{1,16}[。！!]?", text):
         return "名字"
     if re.fullmatch(r"我(?:的)?生日(?:是|在)\s*[\d年月日号./-]+[。！!]?", text):

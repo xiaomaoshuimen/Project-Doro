@@ -24,7 +24,7 @@ from core.model import Connection, close_client, create_client, generate_reply, 
 from time_system.network_clock import beijing_now
 from services.price_update import start_auto_update
 from services.pricing import get_current_price
-from services import config, diagnostics, storage
+from services import config, diagnostics, onboarding, storage
 from services.history_store import active_path
 from time_system.time_chat import last_chat_time
 from time_system.session import TimeSession
@@ -118,6 +118,8 @@ def chat_loop(link, book, session, show_help, greeting=None):
                 paused = None
             if message == "重新连接":
                 link.reconnect()
+                if link.online and onboarding.local_only(link.root):
+                    onboarding.complete(link.root)
             elif handle_local_command(message, book if target else None, session, link.root, target):
                 continue
             elif target is None:
@@ -152,7 +154,11 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
     text = confirmed_text(message)
     focus = growth.assess(profile, text, now, history)
     prompt_memory = lifecycle.relevant_memory(memory, message, profile)
-    cue = lifecycle.cue(text) or focus.cue
+    if session.first_meeting is None and not rows and lifecycle.is_greeting(text):
+        cue = ("今天第一次打招呼。知道对方喜欢的称呼就自然地叫一声，没有就别猜。"
+               "简短地认识一下，不编造共同经历，也不用介绍功能。")
+    else:
+        cue = lifecycle.cue(text) or focus.cue
     cue += decisions.interrupt(link.root, now, text, focus.importance)
     # 问候可能不携带历史。只在本地看近三轮是否说过相似的话，不把过滤掉的对话重新发送。
     closing = lifecycle.signal(text) != "活跃" and not lifecycle.sharing_result(text)
@@ -354,7 +360,7 @@ def add_message(history, role, content):
 @contextmanager
 def chat_client():
     """桌宠和命令行共用同一套启动与退出流程。"""
-    client = open_client(create_client)
+    client = None if onboarding.local_only(HISTORY_FILE.parent) else open_client(create_client)
     stop_updates = None
     try:
         try:

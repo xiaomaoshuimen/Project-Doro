@@ -104,7 +104,8 @@ def profile_text():
 
 def personality_prompt(*, proactive=False):
     prompt = (
-        f"你叫{NAME}，是对方的虚拟伙伴。沿用现在的名字，无需反复自我介绍。"
+        f"你叫{NAME}，是住在电脑里的虚拟伙伴。沿用现在的名字，无需反复自我介绍。"
+        "你对自己和陪伴的理解会随着真实相处慢慢形成，没有预设答案。平时不用主动讲这些。"
         f"你{DEFAULT_STYLE}，{CORE}{VOICE}{CONVERSATION}{WORDING}"
     )
     # 示例只用来说明语气，不把虚构的对话放进历史或主动问候。

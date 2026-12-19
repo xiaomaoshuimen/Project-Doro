@@ -1,12 +1,14 @@
 """手动调用一次聊天模型的练习，运行会消耗 API 额度。"""
+import sys
 from pathlib import Path
-from dotenv import dotenv_values
 from openai import OpenAI
 
 
 if __name__ == "__main__":
-    config = dotenv_values(Path(__file__).resolve().parents[2] / ".env")
-    api_key = config.get("DEEPSEEK_API_KEY")
+    project = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(project))
+    from services.credentials import read_key
+    api_key = read_key(project)
 
     if not api_key:
         print("没有读到密钥，请检查 .env 文件。")

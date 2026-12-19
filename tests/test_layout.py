@@ -24,7 +24,7 @@ class LayoutTests(unittest.TestCase):
         data = project / "data"
         self.assertEqual(storage.ROOT, project)
         self.assertEqual(desktop.ASSETS, project / "assets")
-        self.assertTrue(desktop.ICON.is_file())
+        self.assertNotEqual(desktop.ASSETS / "characters", data / "characters")
         self.assertEqual(chat.HISTORY_FILE, data / "history.json")
         self.assertEqual(desktop.SETTINGS, data / "pet_settings.json")
         self.assertEqual(billing.STATS_FILE, data / "usage_stats.json")

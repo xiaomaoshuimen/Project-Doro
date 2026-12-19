@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox
 
 from character.identity import NAME
 from services import diagnostics
+from ui.onboarding import IntroDialog
 from ui.settings.awareness import AwarenessPage
 from ui.settings.background import BackgroundPage
 from ui.settings.history import HistoryPage
@@ -158,6 +159,11 @@ class SettingsDialog(QDialog):
         self.title = QLabel()
         self.title.setObjectName("title")
         head.addWidget(self.title, 1)
+        self.connection = QPushButton("模型连接")
+        self.connection.setAutoDefault(False)
+        self.connection.setCursor(Qt.PointingHandCursor)
+        self.connection.clicked.connect(self.open_connection)
+        head.addWidget(self.connection)
         layout.addLayout(head)
         self.home = QWidget()
         rows = QVBoxLayout(self.home)
@@ -219,10 +225,20 @@ class SettingsDialog(QDialog):
         self.card.hide()
         self.actions.hide()
         self.back.hide()
+        self.connection.show()
         self.face.show()
         self.home.show()
         self.title.setText(f"{NAME} 设置")
         self.resize_page()
+
+    def open_connection(self):
+        dialog = IntroDialog(self.pet, "connect", settings=self)
+        if dialog.exec():
+            self.accept()
+            # 沿用聊天线程的重连流程，不把设置操作塞进聊天记录。
+            self.pet.reconnecting = True
+            self.pet.panel.dialogue.dispatch("重新连接")
+        dialog.deleteLater()
 
     def open_page(self, title, factory):
         self.page = factory(self.pet)
@@ -230,6 +246,7 @@ class SettingsDialog(QDialog):
         self.content.addWidget(self.page)
         self.title.setText(title)
         self.home.hide()
+        self.connection.hide()
         self.face.hide()
         self.back.show()
         self.card.show()
