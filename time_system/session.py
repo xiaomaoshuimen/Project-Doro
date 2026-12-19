@@ -14,6 +14,18 @@ RETRY_INTERVAL = 5 * 60
 CHECKPOINT = 60
 
 
+def _sync_result(ok, previous, current):
+    """按同一个单调时钟比较两次校时，排除网络请求自身的耗时。"""
+    if not ok:
+        return "sync_failed"
+    if previous is not None and current is not None and current is not previous:
+        old_time, old_tick = previous
+        new_time, new_tick = current
+        if abs(new_time - (old_time + new_tick - old_tick)) <= 1:
+            return "sync_accurate"
+    return "sync_ok"
+
+
 def parse_time(value):
     """旧版对话没有时间戳。缺失或损坏时不猜测。"""
     try:
@@ -52,17 +64,20 @@ def read_record(path):
 
 
 class TimeSession:
-    def __init__(self, path, *, online=True, sync_settings=None):
+    def __init__(self, path, *, online=True, sync_settings=None, on_tick=None, on_sync_result=None):
         from services.config import DEFAULTS
         settings = sync_settings or DEFAULTS["time"]
         self.path = path
+        self.on_tick = on_tick
+        self.on_sync_result = on_sync_result
+        self._manual_sync = False
         self.background = online
         self.online = online and settings["online_sync"]
         self.sync_interval = settings["sync_interval_hours"] * 3600
         self.started = time.monotonic()
         self.reset_streak()
         self.warning = ""
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.wake = threading.Event()
         self.closed = False
         try:
@@ -80,6 +95,26 @@ class TimeSession:
 
     def elapsed(self):
         return max(0, time.monotonic() - self.started)
+
+    def request_sync(self):
+        """桌宠只登记一次请求。已有校时进行时，直接等待它的结果。"""
+        if self.on_sync_result is None:
+            return False
+        with self.lock:
+            if not self.closed and not self._manual_sync:
+                if not self.online:
+                    self._notify_sync("sync_disabled")
+                else:
+                    self._manual_sync = True
+                    self.wake.set()
+        return True
+
+    def _notify_sync(self, result):
+        try:
+            self.on_sync_result(result)
+        except Exception as error:
+            # 即使界面已经关闭，也不能让通知异常中断后续的时间统计。
+            diagnostics.record("interface", error)
 
     def offline_duration(self):
         if self.previous_exit is None:
@@ -121,6 +156,8 @@ class TimeSession:
             if self.closed:
                 return
             self.closed = exiting
+            if exiting:
+                self._manual_sync = False
             if self.warning:
                 return
             now = beijing_now()
@@ -144,6 +181,8 @@ class TimeSession:
                 self.warning = "时间记录写入失败或已在别处修改，已保留原文件。"
 
     def __enter__(self):
+        if self.on_tick:
+            self.on_tick(beijing_now(), offline=True)
         self.checkpoint()
         if self.background:
             threading.Thread(target=self.run, name="doro-clock", daemon=True).start()
@@ -152,14 +191,16 @@ class TimeSession:
     def __exit__(self, *_):
         self.checkpoint(exiting=True)
         self.wake.set()
+        if self.on_tick:
+            self.on_tick(beijing_now())
 
     def run(self):
         next_sync = 0
         while not self.closed:
             if self.online and (time.monotonic() >= next_sync or self.wake.is_set()):
-                self.wake.clear()
                 if self.closed:
                     return
+                previous = clock.anchor
                 try:
                     ok = clock.sync()
                 except Exception as error:
@@ -168,6 +209,14 @@ class TimeSession:
                 else:
                     if not ok:
                         diagnostics.record("clock")
+                with self.lock:
+                    if self.closed:
+                        return
+                    # 一次网络结果同时满足在出发前和等待期间收到的所有手动请求。
+                    self.wake.clear()
+                    if self._manual_sync:
+                        self._manual_sync = False
+                        self._notify_sync(_sync_result(ok, previous, clock.anchor))
                 next_sync = time.monotonic() + (self.sync_interval if ok else RETRY_INTERVAL)
                 self.checkpoint()
             tick, wall = time.monotonic(), time.time()
@@ -176,6 +225,9 @@ class TimeSession:
                 return
             # 长时间挂起或电脑时间突然改变时，提前校时。
             passed = time.monotonic() - tick
-            if passed > CHECKPOINT + 30 or abs(time.time() - wall - passed) > 30:
+            suspended = passed > CHECKPOINT + 30 or abs(time.time() - wall - passed) > 30
+            if suspended:
                 next_sync = 0
             self.checkpoint()
+            if self.on_tick and not self.closed:
+                self.on_tick(beijing_now(), offline=suspended)

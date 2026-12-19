@@ -201,6 +201,12 @@ def handle_command(path, message, history, start=None):
         return True
     if message in MODES:
         clear_pending = MODES[message] != data["mode"]
+        if data["mode"] == "手动" and MODES[message] == "自动":
+            from services import awareness
+            if not awareness.resume(path.parent, start):
+                # 感知文件故障不阻塞记忆开关，用原有的遗忘边界保护手动期间的对话。
+                data["start"] = max(start, data["start"])
+                say(f"{NAME}：桌面感知记录暂不可用，自动记忆将从新消息开始。")
         if MODES[message] != data["mode"] and "暂停" in (MODES[message], data["mode"]):
             data["start"] = start
         data["mode"] = MODES[message]

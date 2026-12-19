@@ -5,12 +5,13 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QContextMenuEvent, QFont, QFontDatabase, QIcon, QInputMethodEvent, QMovie
+from PySide6.QtGui import QContextMenuEvent, QFont, QFontDatabase, QFontMetricsF, QIcon, QInputMethodEvent, QMovie
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMenu, QMessageBox, QPushButton
 
@@ -45,6 +46,7 @@ class TestPet(unittest.TestCase):
         self.enterContext(patch.object(main, "start_auto_update", return_value=Event()))
         self.enterContext(patch("time_system.session.clock.sync", return_value=False))
         self.enterContext(patch.object(main, "get_current_price", return_value=(None, "", None, "")))
+        self.enterContext(patch("core.feedback.get_current_price", return_value=(None, "", None, "")))
         self.model = self.enterContext(patch.object(main, "generate_reply", return_value=("收到啦", None, [], None)))
         self.worker = ChatWorker()
         self.pet = pet.Pet(self.worker, self.root / "settings.json")
@@ -79,6 +81,26 @@ class TestPet(unittest.TestCase):
         self.wait(lambda: not self.panel.busy)
         bubbles = self.panel.bubbles
         return bubbles.itemAt(bubbles.count()-1).widget().toPlainText() if bubbles.count() else ""
+
+    def menu_click(self, group, command):
+        self.panel.more.click()
+        menu = self.panel.menu
+        self.assertTrue(menu.isVisible())
+        if group:
+            menu.items[group].click()
+        self.assertTrue(menu.items[command].isVisible())
+        menu.items[command].click()
+        self.assertFalse(menu.isVisible())
+
+    def details(self, command, name):
+        before = self.bubble_texts()
+        self.send(command)
+        view = self.panel.info_pages[name]
+        self.wait(view.isVisible)
+        labels = self.page_labels(view)
+        self.back_to_chat(view)
+        self.assertEqual(before, self.bubble_texts())
+        return labels
 
     def test_desktop_icon_and_sprite(self):
         self.assertEqual(set(pet.LOOKS), {"doro", "doro_still", "doro_four"})
@@ -241,39 +263,355 @@ class TestPet(unittest.TestCase):
 
     def test_time_queries_in_chat_panel(self):
         self.start()
-        actions = {act.text() for act in self.panel.menu.actions()}
-        self.assertTrue({"查看时间", "查看相处时间", "同步时间"} <= actions)
+        self.assertTrue({"查看时间", "查看相处时间"}.isdisjoint(self.panel.menu.items))
         self.assertIn("北京时间", self.send("Doro，现在几点了？"))
         self.assertIn("星期", self.send("查看时间"))
         self.assertIn("初遇", self.send("查看相处时间"))
         self.assertIn("生日", self.send("你生日是哪天？"))
-        self.assertIn("后台", self.send("同步时间"))
+        from character.feedback import LINES
+        before = self.bubble_texts()
+        self.menu_click("", "同步时间")
+        self.wait(lambda: len(self.bubble_texts()) > len(before) and not self.panel.busy)
+        self.assertIn(self.bubble_texts()[-1], LINES["sync_failed"])
+        self.assertEqual(self.bubble_texts()[:-1], before)
         self.model.assert_not_called()
         self.assertFalse(self.history.exists())
 
-    def test_settings_has_four_modules_and_can_undo_a_live_preview(self):
-        original = self.pet.geometry()
+    def test_manual_sync_only_answers_once_after_result_without_sending_draft(self):
+        started, release = Event(), Event()
+
+        def delayed():
+            started.set()
+            return release.wait(3)
+
+        with patch("time_system.session.clock.sync", side_effect=delayed) as sync:
+            self.start()
+            self.wait(started.is_set)
+            self.panel.entry.setText("还在写的草稿")
+            before = self.bubble_texts()
+            for _ in range(2):
+                self.menu_click("", "同步时间")
+                self.wait(lambda: not self.panel.busy)
+                self.assertIn("核对时间", self.panel.state.text())
+                self.assertEqual(before, self.bubble_texts())
+            release.set()
+            self.wait(lambda: not self.panel.dialogue.sync_pending)
+            self.assertEqual(sync.call_count, 1)
+            self.assertEqual(self.bubble_texts()[:-1], before)
+            self.assertNotIn("核对时间", self.panel.state.text())
+            self.assertNotIn("同步时间", self.bubble_texts())
+            self.assertEqual(self.panel.entry.text(), "还在写的草稿")
+            self.model.assert_not_called()
+            self.assertFalse(self.history.exists())
+
+    def test_sync_completion_does_not_interrupt_a_reply_or_follow_a_conversation_switch(self):
+        self.start()
+        before = self.bubble_texts()
+        self.panel.dialogue.sync_pending = True
+        self.panel.dialogue.current = "聊聊天"
+        self.panel.pending_parts = ["还没说完"]
+        self.worker.operation_result.emit("sync_failed")
+        self.assertEqual(self.panel.pending_parts, ["还没说完"])
+        self.assertEqual(self.bubble_texts(), before)
+        self.assertIn("时间", self.pet.hint)
+        self.panel.pending_parts.clear()
+        self.panel.dialogue.sync_pending = True
+        self.pet.clear_chat_view()
+        self.worker.operation_result.emit("sync_ok")
+        self.assertTrue(self.pet.hint)
+        self.assertEqual(self.bubble_texts(), [])
+        self.model.assert_not_called()
+        self.assertFalse(self.history.exists())
+
+    def test_head_bubble_wraps_at_pause_and_keeps_face_together(self):
+        self.pet.set_size(50, save=False)
+        bubble = self.pet.hint_bubble
+        self.pet.notify("刚才还小小的，这会儿又长高了！")
+        self.assertEqual(bubble.lines, ("刚才还小小的，", "这会儿又长高了！"))
+        self.pet.notify("我变成小小一只了。 (｡･ω･｡)")
+        self.assertIn("(｡･ω･｡)", bubble.lines[-1])
+        self.pet.notify("点我聊天吧")
+        self.assertEqual(bubble.lines, ("点我聊天吧",))
+        self.assertTrue(bubble.decorate)
+
+    def test_head_bubble_fits_every_look_and_resizes_in_place(self):
+        text = "一二三四五六七八九十一二" * 2
+        bubble = self.pet.hint_bubble
+        self.pet.notify(text)
+        with patch.object(self.pet, "react"), patch.object(self.pet, "save_settings", return_value=True):
+            for look in pet.LOOKS:
+                self.pet.switch_look(look)
+                for scale in (50, 100, 150):
+                    with self.subTest(look=look, scale=scale):
+                        self.pet.set_size(scale, save=False)
+                        self.assertEqual("".join(bubble.lines), text)
+                        self.assertEqual(len(bubble.lines), 2)
+                        self.assertEqual(bubble.width(), self.pet.width())
+                        self.assertLess(bubble.geometry().bottom(), 48)
+                        metrics = QFontMetricsF(bubble.ink)
+                        for line in bubble.lines:
+                            self.assertLessEqual(metrics.horizontalAdvance(line), bubble.body.width() - 10)
+                        bubble.animation.setCurrentTime(300)
+                        image = self.pet.grab().toImage()
+                        self.assertGreater(image.pixelColor(round(image.width() / 2),
+                                                            round(20 * image.devicePixelRatio())).alpha(), 220)
+        self.model.assert_not_called()
+
+    def test_head_bubble_replacement_expiry_and_click(self):
+        bubble = self.pet.hint_bubble
+        bounds = self.pet.geometry()
+        self.pet.notify("我回复啦")
+        self.assertTrue(bubble.isVisible())
+        self.assertTrue(bubble.testAttribute(Qt.WA_TransparentForMouseEvents))
+        self.assertFalse(bubble.isWindow())
+        self.assertEqual(bubble.animation.duration(), 5200)
+        bubble.animation.setCurrentTime(5100)
+        self.pet.notify("有话想和你说")
+        self.assertEqual(self.pet.hint, "有话想和你说")
+        self.assertEqual(bubble.animation.currentTime(), 0)
+        bubble.animation.setCurrentTime(5200)
+        self.assertFalse(bubble.isVisible())
+        self.assertFalse(self.pet.hint)
+        self.assertEqual(self.pet.geometry(), bounds)
+        self.pet.notify("点我聊天吧")
+        QTest.mouseClick(self.pet, Qt.LeftButton, pos=bubble.geometry().center())
+        self.assertTrue(self.panel.isVisible())
+        self.assertFalse(bubble.isVisible())
+        self.assertEqual(self.bubble_texts(), [])
+        self.assertFalse(self.history.exists())
+        self.model.assert_not_called()
+
+    def test_appearance_feedback_is_only_for_real_saved_changes(self):
+        self.start()
+        self.pet.switch_look(self.pet.look)
+        self.assertFalse(self.pet.hint)
+        with patch.object(self.pet, "save_settings", return_value=False):
+            self.pet.toggle_motion()
+        self.assertFalse(self.pet.hint)
+        self.pet.toggle_motion()
+        self.wait(lambda: bool(self.pet.hint))
+        self.pet.notify("")
+        self.pet.switch_look("doro_four")
+        self.wait(lambda: not self.pet.feedback.waiting)
+        self.assertFalse(self.pet.hint)
+        self.assertEqual(self.pet.look, "doro_four")
+        self.assertFalse(self.history.exists())
+        self.model.assert_not_called()
+
+    def feedback_model(self, text):
+        create = self.worker.client.with_options.return_value.chat.completions.create
+        choice = SimpleNamespace(message=SimpleNamespace(content=text), finish_reason="stop")
+        usage = SimpleNamespace(prompt_tokens=58, completion_tokens=12)
+        create.return_value = SimpleNamespace(choices=[choice], usage=usage)
+        return create
+
+    def test_feedback_burst_uses_recent_changes_and_only_one_model_request(self):
+        self.start()
+        before = self.bubble_texts()
+        line = "刚才还小小的，这会儿又长高了！"
+        create = self.feedback_model(line)
+        for action in ("smaller", "smaller", "larger"):
+            self.pet.react(action)
+        create.assert_not_called()
+        self.wait(lambda: self.pet.hint == line)
+        create.assert_called_once()
+        prompt = create.call_args.kwargs["messages"][-1]["content"]
+        self.assertEqual(prompt.count("缩小"), 2)
+        self.assertIn("放大", prompt)
+        self.assertEqual(self.bubble_texts(), before)
+        self.assertEqual(billing.load_stats()["rounds"], 1)
+        self.assertFalse(self.history.exists())
+        self.model.assert_not_called()
+
+    def test_manual_sync_can_use_fresh_wording_and_short_repeats_stay_local(self):
+        self.start()
+        before = self.bubble_texts()
+        line = "滴答，我的小钟已经对好啦～"
+        create = self.feedback_model(line)
+        self.panel.entry.setText("私密草稿")
+        with patch("time_system.session.clock.sync", return_value=True):
+            self.menu_click("", "同步时间")
+            self.wait(lambda: not self.panel.busy and not self.panel.dialogue.sync_pending)
+            self.assertEqual(self.bubble_texts(), before + [line])
+            self.menu_click("", "同步时间")
+            self.wait(lambda: not self.panel.busy and not self.panel.dialogue.sync_pending)
+        create.assert_called_once()
+        self.assertNotIn("私密草稿", str(create.call_args))
+        self.assertEqual(self.panel.entry.text(), "私密草稿")
+        self.assertEqual(len(self.bubble_texts()), len(before) + 2)
+        self.assertNotEqual(self.bubble_texts()[-1], line)
+        self.assertFalse(self.history.exists())
+        self.assertEqual(billing.load_stats()["rounds"], 1)
+        self.model.assert_not_called()
+
+    def test_late_setting_reply_does_not_interrupt_chat_but_usage_is_counted(self):
+        self.start()
+        line = "嘿，我能躲进你口袋啦～"
+        create = self.feedback_model(line)
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def respond(**kwargs):
+            started.set()
+            release.wait(3)
+            return create.return_value
+
+        create.side_effect = respond
+        self.pet.react("smaller")
+        self.wait(started.is_set)
+        self.assertEqual(self.send("聊聊天"), "收到啦")
+        release.set()
+        self.wait(lambda: not self.worker.feedback_thread.is_alive())
+        self.assertFalse(self.pet.hint)
+        self.assertNotIn(line, self.bubble_texts())
+        self.assertNotIn(line, self.history.read_text(encoding="utf-8"))
+        self.assertEqual(billing.load_stats()["input"], 58)
+
+    def test_manual_timeout_uses_one_local_reply_and_ignores_late_result(self):
+        self.start()
+        line = "我的小钟和时间对齐啦！"
+        create = self.feedback_model(line)
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def respond(**kwargs):
+            started.set()
+            release.wait(3)
+            return create.return_value
+
+        create.side_effect = respond
+        before = self.bubble_texts()
+        self.panel.dialogue.sync_pending = True
+        self.pet.react("sync_ok")
+        self.wait(started.is_set)
+        self.pet.feedback.deadline.start(1)
+        self.wait(lambda: not self.panel.dialogue.sync_pending)
+        release.set()
+        self.wait(lambda: not self.worker.feedback_thread.is_alive())
+        self.assertNotIn(line, self.bubble_texts())
+        self.assertEqual(len(self.bubble_texts()), len(before) + 1)
+        self.assertEqual(billing.load_stats()["rounds"], 1)
+        self.assertFalse(self.history.exists())
+
+    def size_menu(self):
+        menu = self.pet.make_menu()
+        self.addCleanup(menu.deleteLater)
+        self.addCleanup(menu.hide)
+        action = next(a for a in menu.actions() if a.text() == "调整大小")
+        sub = action.menu()
+        menu.popup(QPoint(300, 180))
+        menu.setActiveAction(action)
+        QTest.keyClick(menu, Qt.Key_Right)
+        self.wait(sub.isVisible)
+        return menu, sub, sub.actions()[0].defaultWidget()
+
+    def test_right_click_size_replaces_diagnostics_and_leaves_four_settings(self):
         dialog = SettingsDialog(self.pet)
         dialog.show()
         self.app.processEvents()
         rows = dialog.findChildren(QPushButton, "row")
-        self.assertEqual([r.accessibleName() for r in rows], ["聊天背景", "形象大小", "聊天记录", "长期记忆"])
+        self.assertEqual([r.accessibleName() for r in rows], ["聊天背景", "聊天记录", "长期记忆", "桌面感知"])
         self.assertTrue(all(r.height() >= 70 for r in rows))
+        dialog.reject()
         menu = self.pet.make_menu()
         actions = [a.text() for a in menu.actions()]
-        self.assertIn("运行诊断", actions)
-        self.assertNotIn("调整大小", actions)
+        self.assertNotIn("运行诊断", actions)
+        self.assertEqual(actions.count("调整大小"), 1)
+        self.assertEqual(actions.index("切换形象") + 1, actions.index("调整大小"))
+        self.assertNotIn("调整大小", self.panel.menu.items)
         self.assertNotIn("性格设置", actions)
-        for size in (150, 50):
-            rows[1].click()
-            dialog.page.slider.setValue(size)
-            self.assertEqual(self.pet.sprite_size.height(), round(212 * size / 100))
-            if size == 150:
-                dialog.back.click()
-            else:
-                dialog.reject()
-            self.assertEqual(self.pet.geometry(), original)
+        self.model.assert_not_called()
+
+    def test_slider_drag_only_saves_on_release_and_reset_restores_default(self):
+        self.pet.move_with_panel(self.pet.screen().availableGeometry().bottomRight())
+        menu, sub, size = self.size_menu()
+        self.assertTrue(self.pet.screen().availableGeometry().contains(sub.frameGeometry()))
+        self.assertFalse(menu.frameGeometry().intersects(sub.frameGeometry()))
+        self.assertFalse(self.pet.frameGeometry().intersects(sub.frameGeometry()))
+        slider = size.slider
+        self.assertEqual(size.percent.text(), "100%")
+        self.assertFalse(size.reset.isEnabled())
+        with patch.object(self.pet, "save_settings", wraps=self.pet.save_settings) as save:
+            QTest.mousePress(slider, Qt.LeftButton, pos=slider.rect().center())
+            for x, percent in ((2, 50), (slider.width() - 2, 150)):
+                point = QPoint(x, slider.height() // 2)
+                QTest.mouseMove(slider, point)
+                self.assertEqual(size.percent.text(), f"{percent}%")
+                self.assertEqual(self.pet.sprite_size.height(), round(212 * percent / 100))
+                self.assertTrue(self.pet.screen().availableGeometry().contains(self.pet.frameGeometry()))
             self.assertFalse(self.pet.settings.exists())
+            save.assert_not_called()
+            QTest.mouseRelease(slider, Qt.LeftButton, pos=point)
+            save.assert_called_once()
+            self.assertEqual(pet.read_settings(self.pet.settings)["size"], 150)
+            QTest.mouseClick(size.reset, Qt.LeftButton)
+            self.assertEqual(pet.read_settings(self.pet.settings)["size"], 100)
+            self.assertEqual(size.percent.text(), "100%")
+            self.assertEqual(save.call_count, 2)
+            self.assertTrue(sub.isVisible())
+            menu.close()
+            self.assertEqual(save.call_count, 2)
+        self.model.assert_not_called()
+
+    def test_size_menu_close_mid_drag_only_undoes_the_unsaved_part(self):
+        menu, sub, size = self.size_menu()
+        size.slider.setValue(80)
+        saved = self.pet.frameGeometry()
+        size.slider.setSliderDown(True)
+        size.slider.setValue(150)
+        self.assertNotEqual(saved, self.pet.frameGeometry())
+        sub.hide()
+        self.assertEqual(self.pet.frameGeometry(), saved)
+        self.assertEqual(self.pet.size_name, 80)
+        self.assertEqual(pet.read_settings(self.pet.settings)["size"], 80)
+        menu.close()
+        self.model.assert_not_called()
+
+    def test_reversing_size_dismisses_the_old_bubble_even_during_cooldown(self):
+        self.start()
+        create = self.feedback_model("咦，我长高啦！")
+        menu, sub, size = self.size_menu()
+        size.slider.setValue(150)
+        self.wait(lambda: self.pet.hint == "咦，我长高啦！")
+        QTest.mouseClick(size.reset, Qt.LeftButton)
+        self.assertEqual(self.pet.size_name, 100)
+        self.assertEqual(self.pet.feedback.waiting, "smaller")
+        self.assertFalse(self.pet.hint)
+        self.wait(lambda: not self.pet.feedback.waiting)
+        self.assertFalse(self.pet.hint)
+        create.assert_called_once()
+
+    def test_reset_from_150_uses_a_smaller_reply_even_if_model_gets_it_backwards(self):
+        self.start()
+        create = self.feedback_model("咦，我更大一只啦！")
+        self.pet.set_size(150)
+        menu, sub, size = self.size_menu()
+        QTest.mouseClick(size.reset, Qt.LeftButton)
+        self.wait(lambda: bool(self.pet.hint))
+        self.assertEqual(self.pet.bubbles.visible.event, "smaller")
+        self.assertNotIn("更大", self.pet.hint)
+        self.assertEqual(self.pet.size_name, 100)
+        self.assertIn("这次：我的形象被缩小了", create.call_args.kwargs["messages"][-1]["content"])
+        create.assert_called_once()
+
+    def test_preview_stops_late_size_response_but_preserves_other_hints(self):
+        self.start()
+        menu, sub, size = self.size_menu()
+        with patch.object(self.worker, "request_feedback", return_value=True):
+            size.slider.setValue(150)
+            self.wait(lambda: bool(self.pet.feedback.pending))
+            previous = self.pet.feedback.pending
+            size.slider.setSliderDown(True)
+            size.slider.setValue(125)
+            self.assertTrue(self.worker.feedback_cancel.is_set())
+            self.worker.feedback_ready.emit(previous, "我长高啦！")
+            self.assertFalse(self.pet.hint)
+            self.pet.bubbles.operation("background", "背景好好看～")
+            size.slider.setValue(100)
+            self.assertEqual(self.pet.hint, "背景好好看～")
+            size.slider.setSliderDown(False)
+            self.assertEqual(self.pet.feedback.waiting, "smaller")
+        menu.close()
         self.model.assert_not_called()
 
     def test_settings_pages_stay_visible_after_opening_near_taskbar(self):
@@ -290,18 +628,15 @@ class TestPet(unittest.TestCase):
             dialog.back.click()
         dialog.reject()
 
-    def test_size_failed_save_can_be_cancelled(self):
+    def test_size_failed_save_automatically_restores_original(self):
         before = self.pet.geometry()
-        dialog = SettingsDialog(self.pet)
-        title, _, _, page = MODULES[1]
-        dialog.open_page(title, page)
-        dialog.page.slider.setValue(140)
-        with patch.object(self.pet, "save_settings", return_value=False), \
-                patch.object(QMessageBox, "warning") as warning:
-            dialog.save()
-            warning.assert_called_once()
-        self.assertFalse(dialog.result())
-        dialog.reject()
+        menu, sub, size = self.size_menu()
+        with patch.object(pet, "save_json", side_effect=OSError):
+            size.slider.setValue(140)
+        self.assertEqual(self.pet.hint, "设置暂时无法保存")
+        self.assertEqual(size.slider.value(), 100)
+        self.assertEqual(self.pet.size_name, "标准")
+        self.assertFalse(self.pet.feedback.waiting)
         self.assertEqual(before, self.pet.geometry())
 
     def test_personality_only_appears_on_request(self):
@@ -316,9 +651,8 @@ class TestPet(unittest.TestCase):
                 seen.append(box.text())
                 box.accept()
 
-        action = next(a for a in self.panel.menu.actions() if a.text() == "查看人格档案")
-        QTimer.singleShot(20, read)
-        action.trigger()
+        QTimer.singleShot(50, read)
+        self.menu_click("查看", "查看人格档案")
         self.assertEqual(self.panel.entry.text(), "没发的草稿")
         QTimer.singleShot(20, read)
         self.panel.entry.setText("查看人格档案")
@@ -470,8 +804,9 @@ class TestPet(unittest.TestCase):
     def test_thinking_queries_are_hidden_but_work_when_typed_without_model_requests(self):
         self.start()
         hidden = {"自主思考", "表达与想法", "查看自主思考", "查看想法", "查看表达欲", "清空想法"}
-        for menu in (self.pet.make_menu(), self.panel.menu):
-            self.assertFalse(hidden.intersection(a.text() for a in menu.actions()))
+        menu = self.pet.make_menu()
+        self.assertFalse(hidden.intersection(a.text() for a in menu.actions()))
+        self.assertTrue(hidden.isdisjoint(self.panel.menu.items))
         with patch("core.thinking.generate") as generate, patch.object(main, "record_usage") as charge:
             for cmd, expected in (("查看自主思考", "联网"), ("查看想法", "待分享"), ("查看表达欲", "表达")):
                 self.enter(cmd)
@@ -579,6 +914,31 @@ class TestPet(unittest.TestCase):
                 self.assertFalse(shown[0].intersects(self.panel.frameGeometry()))
         self.model.assert_not_called()
 
+    def test_context_menu_leaves_space_for_largest_preview(self):
+        area = self.pet.screen().availableGeometry()
+        for pos in (area.topLeft(), area.topRight(), area.center(), area.bottomLeft(), area.bottomRight()):
+            self.pet.set_size(50, save=False)
+            self.pet.move_with_panel(pos)
+            menu = self.pet.make_menu()
+            menu.ensurePolished()
+            sub = menu.size_menu
+            side = menu.actionGeometry(sub.menuAction()), sub.sizeHint()
+            body = self.pet.frameGeometry()
+            menu.popup(pet.menu_position(body, menu.sizeHint(), area, body.center(),
+                                         preview=self.pet.size_preview_bounds(area), side=side))
+            menu.setActiveAction(sub.menuAction())
+            QTest.keyClick(menu, Qt.Key_Right)
+            self.wait(sub.isVisible)
+            slider = sub.actions()[0].defaultWidget().slider
+            slider.setSliderDown(True)
+            slider.setValue(150)
+            for popup in (menu, sub):
+                self.assertTrue(area.contains(popup.frameGeometry()))
+                self.assertFalse(popup.frameGeometry().intersects(self.pet.frameGeometry()))
+            menu.close()
+            menu.deleteLater()
+        self.assertFalse(self.pet.settings.exists())
+
     def enter(self, text):
         self.panel.entry.setText(text)
         QTest.keyClick(self.panel.entry, Qt.Key_Return)
@@ -683,8 +1043,7 @@ class TestPet(unittest.TestCase):
         self.start()
         saved, before = self.history.read_bytes(), self.bubble_texts()
         self.panel.entry.setText("还在写的草稿")
-        action = next(a for a in self.panel.menu.actions() if a.text() == "查看聊天记录")
-        action.trigger()
+        self.panel.controls[1].click()
         view = self.panel.history_view
         self.wait(view.isVisible)
         self.assertFalse(view.empty.isVisible())
@@ -782,7 +1141,7 @@ class TestPet(unittest.TestCase):
         self.assertEqual(view.empty.text(), "没有匹配的记忆")
         self.assertEqual(self.memory_texts(), [])
         self.back_to_chat(view)
-        next(a for a in self.panel.menu.actions() if a.text() == "查看记忆").trigger()
+        self.menu_click("查看", "查看记忆")
         self.wait(lambda: view.isVisible() and not self.panel.busy)
         self.assertEqual(view.search.text(), "")
         self.assertCountEqual(self.memory_texts(), texts)
@@ -846,7 +1205,7 @@ class TestPet(unittest.TestCase):
         for command in ("查看统计", "查看费用"):
             with self.subTest(command=command):
                 if command == "查看统计":
-                    next(a for a in self.panel.menu.actions() if a.text() == command).trigger()
+                    self.menu_click("查看", command)
                 else:
                     self.enter(command)
                 self.wait(lambda: view.isVisible() and not self.panel.busy)
@@ -989,8 +1348,7 @@ class TestPet(unittest.TestCase):
         self.panel.entry.setText("未发送的草稿")
         before = self.bubble_texts()
         self.worker.greeting = (0, "上一段对话的问候")
-        new_chat = next(a for a in self.panel.menu.actions() if a.text() == "新建对话")
-        new_chat.trigger()
+        self.menu_click("对话", "新建对话")
         self.assertEqual(self.bubble_texts(), before)  # 不闪现命令气泡
         self.panel.hide()
         self.wait(lambda: not self.panel.busy)
@@ -1001,7 +1359,7 @@ class TestPet(unittest.TestCase):
         self.assertFalse(self.pet.hint)
         self.pet.show_panel()
         saved = self.history.read_bytes()
-        next(a for a in self.panel.menu.actions() if a.text() == "对话列表").trigger()
+        self.menu_click("对话", "对话列表")
         buttons = self.session_buttons()
         self.assertEqual(set(buttons), {1, 2})
         self.assertIn("2", buttons[2].toolTip())
@@ -1121,7 +1479,7 @@ class TestPet(unittest.TestCase):
         self.assertEqual(self.history_texts(), ["聊聊音乐", "先说第一句。"])
         self.back_to_chat()
         self.assertTrue(self.panel.dialogue.held)
-        self.assertIn("还没有", self.send("查看话题"))
+        self.assertIn("还没有", self.details("查看话题", "topics"))
         self.enter("接着说")
         self.wait(lambda: not self.panel.busy)
         self.assertEqual(main.load_history()[-1]["content"], self.model.return_value[0])
@@ -1170,7 +1528,7 @@ class TestPet(unittest.TestCase):
                          ["我喜欢绘画\n说错了，是音乐", "新答案。"])
         self.assertNotIn("原来的回答。", self.bubble_texts())
         self.assertNotIn("绘画", self.listed_memories())
-        self.assertNotIn("绘画", self.send("查看话题"))
+        self.assertNotIn("绘画", self.details("查看话题", "topics"))
 
     def test_correction_to_next_batch_leaves_original_in_flight(self):
         self.start()
@@ -1288,16 +1646,16 @@ class TestPet(unittest.TestCase):
         self.assertEqual(self.bubble_texts()[-4:], ["我猜是火锅！", "是凉的", "再给个提示嘛。", "那就是冰淇淋！"])
         self.assertEqual(self.model.call_count, 2)
 
-    def test_code_and_local_details_stay_in_single_bubbles(self):
+    def test_code_stays_in_one_bubble_and_mood_details_open_separately(self):
         self.start()
         code = "```python\nprint('你好！')\nprint('晚安。')\n```"
         self.model.return_value = (code, None, [], None)
         before = self.panel.bubbles.count()
         self.assertEqual(self.send("给我一个代码示例"), code)
-        details = self.send("情绪详情")
+        details = self.details("情绪详情", "mood")
         self.assertIn("开心", details)
         self.assertIn("期待", details)
-        self.assertEqual(self.panel.bubbles.count(), before + 4)
+        self.assertEqual(self.panel.bubbles.count(), before + 2)
         self.model.assert_called_once()
 
     def test_late_bubble_never_reaches_new_conversation(self):
@@ -1332,7 +1690,7 @@ class TestPet(unittest.TestCase):
         mood = self.send("查看心情")
         self.assertIn("好奇", mood)
         self.assertNotRegex(mood, r"\d")
-        self.assertIn("担心", self.send("情绪详情"))
+        self.assertIn("担心", self.details("情绪详情", "mood"))
         self.model.assert_called_once()
         self.assertEqual(len(main.load_history()), 2)
 
@@ -1396,7 +1754,7 @@ class TestPet(unittest.TestCase):
             self.start()
             self.assertIn("本地模式", self.panel.state.text())
             self.assertIn("配置密钥", self.send("你好"))
-            self.assertIn("记忆", self.send("记忆帮助"))
+            self.assertIn("记忆", self.details("记忆帮助", "memory_help"))
             before = self.bubble_texts()
             self.enter("对话列表")
             self.assertEqual(set(self.session_buttons()), {1})
@@ -1435,18 +1793,10 @@ class TestPet(unittest.TestCase):
         values = config.update_option(self.root, "model", "timeout", 49)
         self.panel.entry.setText("草稿")
 
-        def change():
-            dialog = self.app.activeModalWidget()
-            if isinstance(dialog, SettingsDialog):
-                dialog.findChildren(QPushButton, "row")[1].click()
-                dialog.page.slider.setValue(123)
-                dialog.apply.click()
-            elif dialog:
-                dialog.reject()
-
-        menu = self.pet.make_menu()
-        QTimer.singleShot(50, change)
-        next(a for a in menu.actions() if a.text() == "设置").trigger()
+        menu, sub, size = self.size_menu()
+        size.slider.setValue(123)
+        sub.close()
+        menu.close()
         self.assertEqual(self.panel.entry.text(), "草稿")
         self.assertEqual(values, config.load_config(self.root))
         self.assertEqual(self.pet.size_name, 123)
@@ -1466,7 +1816,7 @@ class TestPet(unittest.TestCase):
         folder = self.root / "新目录"
         folder.mkdir()
         dialog = SettingsDialog(self.pet)
-        title, _, _, page = MODULES[2]
+        title, _, _, page = next(row for row in MODULES if row[0] == "聊天记录")
         dialog.open_page(title, page)
         dialog.page.select(folder)
         with patch.object(QMessageBox, "question", return_value=QMessageBox.No):
@@ -1485,6 +1835,17 @@ class TestPet(unittest.TestCase):
         self.send("第二条")
         self.assertEqual(self.history.read_bytes(), original)
         self.assertIn("第二条", (folder / "history.json").read_text(encoding="utf8"))
+
+    def test_diagnostic_dialog_remains_accessible_by_command(self):
+        self.start()
+        before = self.bubble_texts()
+        with patch.object(DiagnosticsDialog, "exec", return_value=0) as show:
+            self.assertTrue(self.panel.send("查看诊断"))
+            show.assert_called_once()
+        self.assertEqual(self.bubble_texts(), before)
+        self.assertIn("运行诊断", self.send("运行诊断"))
+        self.assertFalse(self.history.exists())
+        self.model.assert_not_called()
 
     def test_diagnostic_page_preview_copy_clear_and_preferences(self):
         with diagnostics.session(self.root):

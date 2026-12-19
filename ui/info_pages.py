@@ -2,9 +2,10 @@
 from decimal import Decimal
 
 from PySide6.QtCore import Qt, QSize, QSignalBlocker, Signal
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QProgressBar,
                                QPushButton, QVBoxLayout, QWidget)
 
+from core.turns import MEMORY_HELP
 from ui.chat_widgets import Bubble, button, icon, message_scroll
 
 
@@ -32,17 +33,18 @@ class InfoPage(QWidget):
     def __init__(self, panel, title, symbol):
         super().__init__()
         self.panel = panel
+        self.setAccessibleName(title)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 17, 20, 19)
         layout.setSpacing(10)
         header = QHBoxLayout()
         self.back = button("back", "返回聊天 (Esc)")
-        self.back.clicked.connect(panel.close_page)
+        self.back.clicked.connect(self.go_back)
         header.addWidget(self.back)
-        heading = caption(title, "#193967", 16, True)
-        heading.setFixedHeight(44)
-        heading.setAlignment(Qt.AlignCenter)
-        header.addWidget(heading, 1)
+        self.heading = caption(title, "#193967", 16, True)
+        self.heading.setFixedHeight(44)
+        self.heading.setAlignment(Qt.AlignCenter)
+        header.addWidget(self.heading, 1)
         collapse = button("close", "收起聊天")
         collapse.clicked.connect(panel.hide)
         header.addWidget(collapse)
@@ -55,6 +57,9 @@ class InfoPage(QWidget):
         mark.setPixmap(icon(symbol, "#83a3ce").pixmap(QSize(32, 32)))
         blank.addWidget(mark, 0, Qt.AlignCenter)
         self.empty = caption("", "#48658e", 14)
+        self.empty.setWordWrap(True)
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setFixedWidth(280)
         blank.addWidget(self.empty, 0, Qt.AlignCenter)
         layout.addWidget(self.placeholder, 1, Qt.AlignCenter)
         self.scroll = message_scroll()
@@ -63,6 +68,9 @@ class InfoPage(QWidget):
         self.rows.setSpacing(10)
         self.rows.setAlignment(Qt.AlignTop)
         layout.addWidget(self.scroll, 1)
+
+    def go_back(self):
+        self.panel.close_page()
 
     def show_empty(self, text=""):
         self.empty.setText(text)
@@ -155,8 +163,61 @@ class MemoryView(InfoPage):
         self.layout().insertWidget(1, self.toolbar)
         self.more = more_button("查看更多记忆", self.load_more)
         self.rows.addWidget(self.more, 0, Qt.AlignHCenter)
+        self.help_button = button("help", "记忆帮助", "#3263a4")
+        self.help_button.setIconSize(QSize(20, 20))
+        self.help_button.setStyleSheet(
+            "QPushButton {background:transparent; border:0; border-radius:16px;}"
+            "QPushButton:hover, QPushButton:focus {background:#eff7ff;}")
+        self.help_button.clicked.connect(self.show_help)
+        corner = QHBoxLayout(self.heading)
+        corner.setContentsMargins(0, 0, 0, 0)
+        corner.addWidget(self.help_button, 0, Qt.AlignRight)
+        self.help_page = message_scroll()
+        self.help_page.setAccessibleName("记忆帮助")
+        self.help_page.hide()
+        self.layout().addWidget(self.help_page, 1)
+
+    def show_help(self):
+        """保留当前筛选结果和滚动位置，帮助页不经过聊天线程。"""
+        if self.help_page.widget().layout() is None:
+            rows = QVBoxLayout(self.help_page.widget())
+            rows.setContentsMargins(1, 6, 5, 5)
+            rows.setSpacing(10)
+            rows.setAlignment(Qt.AlignTop)
+            add_intro(rows, MEMORY_HELP["summary"])
+            add_notes(rows, MEMORY_HELP)
+        self.toolbar.hide()
+        self.scroll.hide()
+        self.placeholder.hide()
+        self.help_button.hide()
+        self.heading.setText("记忆帮助")
+        self.setAccessibleName("记忆帮助")
+        self.back.setAccessibleName("返回长期记忆 (Esc)")
+        self.back.setToolTip(self.back.accessibleName())
+        self.help_page.show()
+        self.help_page.verticalScrollBar().setValue(0)
+        self.back.setFocus()
+
+    def close_help(self):
+        self.help_page.hide()
+        self.heading.setText("长期记忆")
+        self.setAccessibleName("长期记忆")
+        self.back.setAccessibleName("返回聊天 (Esc)")
+        self.back.setToolTip(self.back.accessibleName())
+        self.help_button.show()
+        self.toolbar.setVisible(bool(self.items))
+        self.show_empty(self.empty.text())
+
+    def go_back(self):
+        if self.help_page.isHidden():
+            super().go_back()
+        else:
+            self.close_help()
+            self.help_button.setFocus()
 
     def clear(self):
+        if not self.help_page.isHidden():
+            self.close_help()
         self.items = []
         self.matches = []
         with QSignalBlocker(self.search):
@@ -204,6 +265,260 @@ def card(color="white"):
     layout.setContentsMargins(17, 13, 17, 13)
     layout.setSpacing(7)
     return frame, layout
+
+
+def badge(text, ink, tint):
+    tag = caption(text, ink)
+    tag.setStyleSheet(tag.styleSheet() + f"background:{tint}; border-radius:9px; padding:1px 8px;")
+    return tag
+
+
+def meter(name, value, fill, height=8):
+    bar = QProgressBar()
+    bar.setAccessibleName(name)
+    bar.setRange(0, 100)
+    bar.setValue(value)
+    bar.setTextVisible(False)
+    bar.setFixedHeight(height)
+    radius = height // 2
+    bar.setStyleSheet(f"QProgressBar {{border:0; background:#edf3fb; border-radius:{radius}px;}}"
+                      f"QProgressBar::chunk {{background:{fill}; border-radius:{radius}px;}}")
+    return bar
+
+
+class NeedsView(InfoPage):
+    """按需展示本次查询的快照，阶段与概括由本地需求模块提供。"""
+    COLORS = {
+        # 进度条、阶段文字和底色
+        "正常": ("#679bec", "#365f9c", "#eaf2ff"),
+        "渴望": ("#34ab9b", "#146f64", "#def6f1"),
+        "受挫": ("#e49c58", "#8d531f", "#fff1df"),
+        "适应": ("#9b87d9", "#634799", "#f1edff"),
+    }
+
+    def __init__(self, panel):
+        super().__init__(panel, "当前需求", "memory")
+        self.rows.setContentsMargins(1, 10, 5, 5)
+
+    def need_row(self, name, value, stage):
+        fill, ink, tint = self.COLORS[stage]
+        row = QHBoxLayout()
+        row.addWidget(caption(name, "#274368", 14, True))
+        row.addWidget(badge(stage, ink, tint))
+        row.addStretch()
+        row.addWidget(caption(str(value), "#274368", 15, True))
+        group = QVBoxLayout()
+        group.setSpacing(5)
+        group.addLayout(row)
+        group.addWidget(meter(f"{name}需求，{stage}", value, fill))
+        return group
+
+    def display(self, data, keyword=""):
+        if data is None:
+            self.show_empty("暂时无法读取需求")
+            return
+        self.show_empty()
+        summary, box = card("#deedff")
+        line = QHBoxLayout()
+        mark = QLabel()
+        mark.setPixmap(icon("memory", "#356fc6").pixmap(QSize(18, 18)))
+        line.addWidget(mark)
+        text = caption(data["summary"], "#214f89", 14)
+        text.setWordWrap(True)
+        line.addWidget(text, 1)
+        box.addLayout(line)
+        self.rows.addWidget(summary)
+
+        detail, box = card()
+        box.setSpacing(17)
+        for item in data["items"]:
+            box.addLayout(self.need_row(item["name"], item["value"], item["stage"]))
+        self.rows.addWidget(detail)
+        self.rows.addWidget(caption("数值从 0 到 100，越高表示此刻的需求越强。"), 0, Qt.AlignHCenter)
+
+
+def paragraph(text, color="#274368", size=13, bold=False):
+    label = caption(text, color, size, bold)
+    label.setWordWrap(True)
+    return label
+
+
+def add_intro(rows, text):
+    summary, box = card("#deedff")
+    box.addWidget(paragraph(text, "#214f89", 14))
+    rows.addWidget(summary)
+
+
+def add_notes(rows, data):
+    for item in data["items"]:
+        frame, box = card()
+        box.setContentsMargins(17, 10, 17, 10)
+        box.setSpacing(5)
+        box.addWidget(paragraph(item["title"], "#215cb5", 14, True))
+        box.addWidget(paragraph(item["text"]))
+        rows.addWidget(frame)
+
+
+class DetailsView(InfoPage):
+    """一次展示一份只读快照，长说明自动换行。"""
+    TITLES = {
+        "interests": ("兴趣爱好", "interest"),
+        "topics": ("关注话题", "topic"),
+        "prices": ("模型价格", "price"),
+        "mood": ("当前情绪", "mood"),
+        "chat_help": ("对话帮助", "help"),
+        "memory_help": ("记忆帮助", "help"),
+    }
+
+    def __init__(self, panel, name):
+        super().__init__(panel, *self.TITLES[name])
+        self.name = name
+        self.scroll.setAccessibleName(self.heading.text())
+
+    def display(self, data, keyword=""):
+        self.clear()
+        if self.name == "memory_help" and data is None:
+            data = MEMORY_HELP
+        if data is None:
+            self.show_empty("暂时无法读取" + self.heading.text())
+            return
+        if not data["items"]:
+            self.show_empty(data["summary"] or "暂无可显示的内容")
+            return
+        self.show_empty()
+        if data["summary"]:
+            add_intro(self.rows, data["summary"])
+        if (self.name in ("chat_help", "memory_help")
+                or any("\n" in item["text"] for item in data["items"])):
+            add_notes(self.rows, data)
+            return
+
+        detail, box = card()
+        box.setSpacing(8 if len(data["items"]) >= 10 else 12)
+        for item in data["items"]:
+            title, text = item["title"], item["text"]
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            label = caption(title, "#274368", 14, True)
+            row.addWidget(label)
+            if self.name == "mood":
+                value = text.partition("/")[0].strip()
+                if value.isdecimal() and len(value) <= 3 and int(value) <= 100:
+                    row.addWidget(meter(f"{title}强度", int(value), "#6598ee"), 1)
+                number = caption(text, "#25569d", 13)
+                number.setMinimumWidth(66)
+                number.setAlignment(Qt.AlignRight)
+                row.addWidget(number)
+            else:
+                priced = self.name == "prices" and ("元" in text or "¥" in text)
+                note = paragraph(text, "#215cb5" if priced else "#48658e", 13, priced)
+                if len(text) > 18:
+                    box.addLayout(row)
+                    box.addWidget(note)
+                    continue
+                note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                row.addWidget(note, 1)
+            box.addLayout(row)
+        self.rows.addWidget(detail)
+
+
+class DecisionView(InfoPage):
+    """展示最近一次选择，不因打开页面而重新评分。"""
+    def __init__(self, panel):
+        super().__init__(panel, "当前决策", "list")
+        self.rows.setSpacing(8)
+
+    def section(self, color="white"):
+        frame, box = card(color)
+        box.setContentsMargins(17, 9, 17, 9)
+        box.setSpacing(5)
+        self.rows.addWidget(frame)
+        return box
+
+    def display(self, data, keyword=""):
+        if data is None:
+            self.show_empty("暂时无法读取决策")
+            return
+        if not data.get("activity"):
+            self.show_empty(data.get("summary") or "还没有做出选择")
+            return
+        self.show_empty()
+        box = self.section("#deedff")
+        line = QHBoxLayout()
+        line.addWidget(caption(data["activity"], "#215cb5", 16, True))
+        line.addStretch()
+        if data["next"]:
+            next_check = data["next"]
+            if "评估" not in next_check:
+                next_check = "下次评估  ·  " + next_check
+            line.addWidget(caption(next_check, "#436796"))
+        box.addLayout(line)
+        box.addWidget(paragraph(data["summary"], "#214f89"))
+
+        box = self.section()
+        for name, key in (("契机", "trigger"), ("原因", "reason"), ("暂停", "paused")):
+            if data[key]:
+                line = QHBoxLayout()
+                line.setSpacing(12)
+                line.addWidget(caption(name, "#56769f", 13), 0, Qt.AlignTop)
+                line.addWidget(paragraph(data[key]), 1)
+                box.addLayout(line)
+        if data["candidates"]:
+            box = self.section()
+            box.addWidget(caption("候选行为评分", "#274368", 13, True))
+            for candidate in data["candidates"]:
+                name, score = candidate["name"], candidate["score"]
+                selected = name == data["activity"]
+                ink = "#215cb5" if selected else "#45658f"
+                fill = "#4884ea" if selected else "#a8c6f1"
+                row = QHBoxLayout()
+                label = caption(name, ink, 13, selected)
+                label.setMinimumWidth(64)
+                row.addWidget(label)
+                row.addWidget(meter(f"{name}评分", score, fill, 6), 1)
+                number = caption(str(score), ink, 13, selected)
+                number.setMinimumWidth(28)
+                number.setAlignment(Qt.AlignRight)
+                row.addWidget(number)
+                box.addLayout(row)
+        if data["reflection"]:
+            box = self.section("#e0f5f1")
+            box.addWidget(caption("最近的感悟", "#146f64", 13, True))
+            box.addWidget(paragraph(data["reflection"], "#245e5b"))
+
+
+class IntentionsView(InfoPage):
+    COLORS = {
+        "临时念头": ("#146f64", "#def6f1"),
+        "短期计划": ("#275da2", "#eaf2ff"),
+        "长期目标": ("#634799", "#f1edff"),
+    }
+
+    def __init__(self, panel):
+        super().__init__(panel, "当前意愿", "memory")
+
+    def display(self, data, keyword=""):
+        if data is None:
+            self.show_empty("暂时无法读取意愿")
+            return
+        if not data["items"]:
+            self.show_empty(data["summary"] or "暂时没有特别想做的事")
+            return
+        self.show_empty()
+        summary, box = card("#deedff")
+        box.addWidget(paragraph(data["summary"], "#214f89", 14))
+        self.rows.addWidget(summary)
+        for item in data["items"]:
+            tile, box = card()
+            line = QHBoxLayout()
+            ink, tint = self.COLORS[item["kind"]]
+            line.addWidget(badge(item["kind"], ink, tint))
+            line.addWidget(caption(item["status"]))
+            line.addStretch()
+            line.addWidget(caption(f"意愿强度  {item['strength']}", ink))
+            box.addLayout(line)
+            box.addWidget(paragraph(item["title"], "#274368", 14, True))
+            self.rows.addWidget(tile)
 
 
 class StatsView(InfoPage):

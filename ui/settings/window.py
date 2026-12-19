@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox
 
 from character.identity import NAME
 from services import diagnostics
-from ui.settings.appearance import AppearancePage
+from ui.settings.awareness import AwarenessPage
 from ui.settings.background import BackgroundPage
 from ui.settings.history import HistoryPage
 from ui.settings.memory import MemoryPage
@@ -14,9 +14,9 @@ from ui.settings.memory import MemoryPage
 # 标题、说明、图标名、页面。未来添加项目时在这里登记。
 MODULES = (
     ("聊天背景", "选择聊天窗口的背景图片", "image", BackgroundPage),
-    ("形象大小", "调整桌面上 Doro 的大小", "size", AppearancePage),
     ("聊天记录", "更改保存位置或清空全部聊天记录", "folder", HistoryPage),
     ("长期记忆", "查找、修改或删除 Doro 记住的事情", "memory", MemoryPage),
+    ("桌面感知", "判断忙闲，了解你的兴趣和临时需要", "awareness", AwarenessPage),
 )
 
 STYLE = """
@@ -65,8 +65,9 @@ QSlider::handle:horizontal {background:white; border:2px solid #3973da; border-r
 
 def glyph(kind):
     """用矢量线条画小图标，避免依赖电脑是否安装了表情字体。"""
-    colors = {"image": ("#e5efff", "#3167ca"), "size": ("#f0eaff", "#7852c9"),
-              "folder": ("#e0f6f3", "#187e78"), "memory": ("#ffebef", "#c34a69")}
+    colors = {"image": ("#e5efff", "#3167ca"),
+              "folder": ("#e0f6f3", "#187e78"), "memory": ("#ffebef", "#c34a69"),
+              "awareness": ("#fff2d9", "#ae6818")}
     bg, fg = colors.get(kind, ("#e8effc", "#52709e"))
     icon = QPixmap(88, 88)
     icon.fill(Qt.transparent)
@@ -83,19 +84,16 @@ def glyph(kind):
         p.drawEllipse(QPointF(18, 18), 1.5, 1.5)
         p.drawPolyline([QPointF(13, 27), QPointF(18, 23), QPointF(21, 26),
                         QPointF(26, 20), QPointF(32, 26)])
-    elif kind == "size":
-        for angle in (0, 180):
-            p.save()
-            p.translate(22, 22)
-            p.rotate(angle)
-            p.drawLine(2, -2, 9, -9)
-            p.drawLine(2, -9, 9, -9)
-            p.drawLine(9, -2, 9, -9)
-            p.restore()
     elif kind == "folder":
         p.drawPolyline([QPointF(11, 19), QPointF(11, 14), QPointF(19, 14),
                         QPointF(22, 17), QPointF(31, 17), QPointF(31, 20)])
         p.drawRoundedRect(QRectF(11, 19, 22, 12), 2.5, 2.5)
+    elif kind == "awareness":
+        p.drawRoundedRect(QRectF(11, 12, 22, 16), 3, 3)
+        p.drawLine(18, 33, 26, 33)
+        p.drawLine(22, 28, 22, 33)
+        p.drawPolyline([QPointF(15, 21), QPointF(19, 21), QPointF(22, 17),
+                        QPointF(25, 23), QPointF(27, 20), QPointF(30, 20)])
     elif kind == "memory":
         heart = QPainterPath(QPointF(22, 32))
         heart.cubicTo(4, 21, 15, 7, 22, 16)
@@ -248,7 +246,8 @@ class SettingsDialog(QDialog):
         if self.page is None:
             return
         try:
-            if self.page.save() is False:
+            result = self.page.save()
+            if result is False:
                 return
         except (ValueError, OSError) as error:
             diagnostics.record("config_save", error)
@@ -256,6 +255,11 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "设置没有保存", problem)
             return
         self.accept()
+        # 背景页在实际变化时返回事件名。弹窗关闭后再交给桌宠决定是否回应。
+        if isinstance(result, str):
+            self.pet.react(result)
+        elif not isinstance(self.page, BackgroundPage):
+            self.pet.notify("设置已保存")
 
     def reject(self):
         if self.pet.clearing_history is self:

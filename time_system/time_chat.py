@@ -174,12 +174,15 @@ def local_answer(message, session, book):
     query = time_query(message)
     if query is None:
         return None
-    now = beijing_now()
     if query == "同步时间":
+        request_sync = getattr(session, "request_sync", None)
+        if callable(request_sync) and request_sync() is True:
+            return ""
         if not session.online:
             return "本次未启用联网校时。"
         session.wake.set()
         return "已在后台请求校时，稍后可以用「查看时间」核对。"
+    now = beijing_now()
     if query == "查看时间":
         return f"北京时间 {now:%H:%M:%S}，{day_part(now.hour)}。\n{calendar(now)}。\n{clock.describe()}。"
     if query == "几点":

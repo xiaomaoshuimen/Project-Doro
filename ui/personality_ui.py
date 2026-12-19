@@ -30,7 +30,8 @@ def confirm_proactive(parent, rules):
         f"选择沉默也可能产生费用。每天最多判断 {rules['daily_limit']} 次，"
         f"每日预估预算为 {rules['daily_budget']:.2f} 元。\n\n"
         f"北京时间 {rules['quiet_start']:02d}:00 至 {rules['quiet_end']:02d}:00、"
-        "隐藏桌宠或暂停记忆时不发起判断。随时可在这里关闭。")
+        "隐藏桌宠或暂停记忆时不发起判断。她可能冒个小气泡，或静默留一条消息。"
+        "点开气泡不会额外请求模型。随时可在这里关闭。")
     allow = box.addButton("开启", QMessageBox.AcceptRole)
     cancel = box.addButton("取消", QMessageBox.RejectRole)
     box.setDefaultButton(cancel)

@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 
-from character import emotions, growth, interests, personality, reflection, thoughts
+from character import emotions, growth, interests, needs, personality, reflection, thoughts
+from core import decisions, decision_review
 from core.initiative import estimated_cost, quiet
 from memory import lifecycle, topics
 from memory.conversations import load_book, recent_turns
@@ -168,7 +169,7 @@ def check(client, root, cancelled):
         if not last or now - last < IDLE:
             return
         profile = growth.load(root, create=False)
-        mood = emotions.load_mood(root, now)
+        mood = needs.current_mood(root, now)
         if not profile or not mood:
             return
         state = thoughts.load(root, book, memory, profile, now)
@@ -179,10 +180,18 @@ def check(client, root, cancelled):
         if not seed or random.random() >= chance(seed, mood, now, prior["count"]):
             return
         attempt = dict(prior, at=now.isoformat(), count=prior["count"] + 1)
+        # 复盘只能替代已经获准的独处思考。共用当日次数、冷却和预算。
+        pending = decisions.due_review(root, now) if online else None
         if online:
             model = settings["model"]["name"]
-            messages = request(seed, now, mood)
-            cost = estimated_cost(messages, model, MAX_OUTPUT)
+            if pending:
+                messages = decision_review.request(*pending["args"])
+                cost = estimated_cost(messages, model, decision_review.MAX_OUTPUT)
+                if cost is None or cost > Decimal(decision_review.MAX_COST):
+                    return
+            else:
+                messages = request(seed, now, mood)
+                cost = estimated_cost(messages, model, MAX_OUTPUT)
             budget = Decimal(str(rules["daily_budget"]))
             if cost is None or Decimal(str(prior["reserved"])) + cost > budget:
                 return
@@ -191,11 +200,20 @@ def check(client, root, cancelled):
             return
         state["attempt"] = attempt
         thoughts.save(root, state)
+        if pending and not decisions.reserve_review(root, now, pending):
+            return
 
     if cancelled():
         return
-    note, feeling = generate(client, messages, model, now) if online else associate(seed, now, mood)
-    if cancelled() or not parse_idea(note):
+    if pending:
+        result = decision_review.generate(client, messages, model, now)
+        if not result:
+            return
+    else:
+        note, feeling = generate(client, messages, model, now) if online else associate(seed, now, mood)
+        if not parse_idea(note):
+            return
+    if cancelled():
         return
     with thoughts.LOCK:
         done = beijing_now()
@@ -205,14 +223,24 @@ def check(client, root, cancelled):
                 or growth.load(root, create=False) != profile
                 or thoughts.load(root, book, memory, profile, done) != state or cancelled()):
             return
+        if pending:
+            if decisions.remember_review(root, done, now, pending, result):
+                needs.record(root, done, "思考")
+                decisions.complete(root, done, "自主思考")
+            return
         grounded = seed.anchor >= 0
         source = (thoughts.fingerprint(state["scope"], seed.anchor) if grounded
                   else thoughts.fingerprint("interest", seed.topic))
-        thoughts.remember(state, note, seed.topic, seed.anchor, source, done)
+        accepted = thoughts.remember(state, note, seed.topic, seed.anchor, source, done)
         # 先保存这次影响的指纹，避免在写入异常或重启后反复影响自己。
         changes = reflection.apply(state["reflection"], profile, done, source, seed.topic,
                                    feeling, grounded=grounded)
         thoughts.save(root, state)
+        if accepted:
+            satisfaction = needs.satisfaction({feeling: 10})
+            needs.record(root, done, "思考", affinity=seed.affinity, satisfaction=satisfaction)
+            decisions.complete(root, done, "自主思考", satisfaction=satisfaction,
+                               important=note["importance"] >= 85, idea=True, curious=feeling == "好奇")
         if changes:
             growth.save(root, profile)
             emotions.record_event(root, done, changes)

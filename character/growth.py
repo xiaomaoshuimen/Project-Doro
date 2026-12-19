@@ -6,10 +6,10 @@ from dataclasses import dataclass
 from character import interests
 from core.interaction import say
 from core.turns import confirmed_text
-from memory import topics
+from memory import lifecycle, topics
 from memory.chat_commands import confirm_delete
 from memory.long_term import PRIVATE
-from services import diagnostics, storage
+from services import awareness, diagnostics, storage
 from time_system.network_clock import beijing_now
 
 SKIP = topics.NO_TRACK
@@ -57,6 +57,7 @@ class Focus:
     cue: str = ""
     importance: float = 50
     avoid: bool = False
+    favorite: str = ""
 
 
 def assess(data, text, now, history=()):
@@ -94,7 +95,7 @@ def assess(data, text, now, history=()):
 def learn(root, data, history, now, reaction):
     """同一轮只算一次。兴趣只看 Doro 本轮的直接情绪，不循环累加上次心情。"""
     text = confirmed_text(history[-1]["content"])
-    if not data or PRIVATE.search(text) or SKIP.search(text):
+    if not data or PRIVATE.search(text) or SKIP.search(text) or lifecycle.signal(text) in ("暂停", "结束"):
         return
     graph = data["topics"]
     names = topics.detect(graph, text)
@@ -109,9 +110,15 @@ def learn(root, data, history, now, reaction):
         changes = reaction.changes if reaction else {}
         def strength(*keys):
             return min(1, max(0, *(changes.get(k, 0) for k in keys)) / 25)
-        interests.update(data["interests"], visible, now,
-                         positive=strength("开心", "好奇", "期待"),
-                         negative=strength("难过", "生气", "无聊"))
+        positive = strength("开心", "好奇", "期待")
+        negative = strength("难过", "生气", "无聊")
+        # 只参考聊过多天、用户主动提过的单个话题。多件事混在一起时不猜情绪指向。
+        shared = {}
+        if len(names) == 1 and positive and not negative:
+            name = names[0]
+            if name not in interests.EVENTS and graph[name]["days"] >= 2 and graph[name]["own"]:
+                shared[name] = awareness.preference(root, name, now)
+        interests.update(data["interests"], visible, now, positive, negative, shared=shared)
     save(root, data)
 
 
@@ -123,7 +130,7 @@ def handle_command(root, message):
         say("暂时无法读取兴趣和话题，已保留原文件。")
         return True
     if message == "清空兴趣和话题":
-        if confirm_delete("清空所有对话共享的话题、关联和兴趣变化，恢复最初的兴趣",
+        if confirm_delete("清空所有对话共享的话题、关联、待分享想法和本地感知记录，恢复最初的兴趣和表达习惯",
                           kept="聊天记录、长期记忆、心情和用量统计"):
             if load(root, create=False) != data:
                 say("数据已经变化，未清空。")
@@ -132,8 +139,11 @@ def handle_command(root, message):
                 data["topics"].clear()
                 if save(root, data):
                     from character import thoughts
-                    thoughts.clear(root, reset_growth=True)
-                    say("已经恢复最初的兴趣，话题与待分享想法已清空，表达习惯已重置。")
+                    cleared = thoughts.clear(root, reset_growth=True)
+                    reset = awareness.reset(root)
+                    say("已经恢复最初的兴趣，话题已清空。"
+                        + ("待分享想法和表达习惯已重置。" if cleared else "待分享想法和表达习惯未能重置。")
+                        + ("本地感知记录已重置。" if reset else "本地感知记录未能重置，请检查记录文件。"))
                 else:
                     say("清空失败，原文件已保留。")
         return True

@@ -160,7 +160,7 @@ class MemoryPage(QWidget):
         self.snapshot = updated
         from character import thoughts
         thoughts.clear(self.path.parent)
-        self.pet.worker.greeting = None
+        self.pet.bubbles.clear(reset_habits=True)
 
     def save(self):
         if not self.selected:

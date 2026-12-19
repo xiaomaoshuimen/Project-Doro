@@ -14,6 +14,21 @@ SHAPES = {
     "history": '<path d="M3 11v-6m0 6h6M3 11a9 9 0 1 1 2 7M12 7v5l4 2"/>',
     "memory": '<path d="M12 5Q2 -2 2 10 Q2 14 12 21 Q22 14 22 10 Q22 -2 12 5z"/>',
     "stats": '<path d="M4 20V11M12 20V4M20 20V8"/>',
+    "next": '<path d="M9 5l7 7-7 7"/>',
+    "chat": '<path d="M21 11a9 8 0 0 1-12 7.5L4 21l1-5A9 8 0 1 1 21 11zM8 11h8"/>',
+    "view": '<path d="M2 12Q12-3 22 12Q12 27 2 12z"/><circle cx="12" cy="12" r="3.4"/>',
+    "sync": '<path d="M4 10a8 8 0 0 1 14-4l2 3m0-5v5h-5M20 14a8 8 0 0 1-14 4l-2-3m0 5v-5h5"/>',
+    "settings": '<path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/>',
+    "new": '<circle cx="12" cy="12" r="9"/><path d="M12 8v8m-4-4h8"/>',
+    "help": '<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 3l-1 1v.5M12 17h.1"/>',
+    "profile": '<circle cx="12" cy="7.5" r="4"/><path d="M4 21a8 6 0 0 1 16 0"/>',
+    "mood": '<circle cx="12" cy="12" r="9"/><path d="M8 10h.2m7.6 0h.2M8 14q4 5 8 0"/>',
+    "need": '<path d="M2 12h5l3-8 4 16 3-8h5"/>',
+    "decision": '<path d="M12 21v-7l7-8m-5 0h5v5M12 14 5 6m5 0H5v5"/>',
+    "wish": '<path d="M12 2l2.6 7L22 12l-7.4 3L12 22l-2.6-7L2 12l7.4-3z"/>',
+    "interest": '<path d="M12 2l3 6.5 7 1-5 5 1.2 7L12 18l-6.2 3.5L7 14.5l-5-5 7-1z"/>',
+    "topic": '<path d="M4 8h17M3 16h17M10 3 6 21m12-18-4 18"/>',
+    "price": '<path d="M3 3h10l9 9-10 10-9-9z"/><circle cx="8.5" cy="8.5" r="1.4"/>',
 }
 
 

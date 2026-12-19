@@ -6,6 +6,7 @@ from threading import RLock
 from services import diagnostics, pricing, storage
 
 DEFAULTS = {
+    "awareness": {"enabled": False},
     "model": {"name": pricing.MODEL, "context_turns": 10, "timeout": 15, "max_retries": 1},
     "thinking": {"mode": "联网", "daily_limit": 15, "daily_budget": 0.10},
     "initiative": {
@@ -70,6 +71,7 @@ def validate_config(raw, issues=None):
         rules["enabled"] = False
     if errors:
         result["thinking"]["mode"] = "暂停"
+        result["awareness"]["enabled"] = False
     if issues is not None:
         issues.extend(errors)
     return result

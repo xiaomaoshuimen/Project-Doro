@@ -2,8 +2,11 @@
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QLineEdit
 
+from character import emotions
+from character.feedback import Feedback
 from character.personality import PROFILE_COMMANDS
 from core import turns
+from time_system.network_clock import beijing_now
 
 
 class MessageEntry(QLineEdit):
@@ -37,6 +40,7 @@ class Dialogue(QObject):
         self.deferred = ""
         self.paused_input = ""
         self.online_label = ""
+        self.sync_pending = False
         self.expiry = QTimer(self)
         self.expiry.setSingleShot(True)
         self.expiry.timeout.connect(self.expire)
@@ -69,6 +73,8 @@ class Dialogue(QObject):
             label = "我在听，继续说"
         elif self.playing:
             label = "正在说…"
+        elif self.sync_pending and (not self.current or turns.time_query(self.current) == "同步时间"):
+            label = "正在核对时间…"
         elif self.current:
             label = "正在想…"
         else:
@@ -99,6 +105,8 @@ class Dialogue(QObject):
             self.refresh()
 
     def dispatch(self, text):
+        if turns.time_query(text) == "同步时间":
+            self.sync_pending = True
         self.current = text
         self.delivered = False
         self.override = ""
@@ -137,13 +145,19 @@ class Dialogue(QObject):
             self.end_playback(pause=action == "pause")
 
     def command(self, text):
+        if self.sync_pending and turns.time_query(text) == "同步时间":
+            return True  # 已经在核对，复用这一次的结果。
         if text in PROFILE_COMMANDS:
             self.panel.profile_requested.emit()
+            return True
+        if text == "查看诊断":
+            self.panel.diagnostics_requested.emit()
             return True
         # 有未发出的聊天时，只允许查询。不能让它跟着会话切换或删除一起走。
         query = turns.is_query(text)
         # 页面操作不作为用户发言，包括排在当前回复之后的查询。
-        echo = not turns.page_query(text) and not text.startswith(("新建对话", "新建会话", "切换对话", "切换会话"))
+        echo = (not turns.page_query(text) and turns.time_query(text) != "同步时间"
+                and not text.startswith(("新建对话", "新建会话", "切换对话", "切换会话")))
         if self.lines and not query:
             self.panel.set_state("先发完或输入「算了」", True)
             return False
@@ -262,3 +276,115 @@ class Dialogue(QObject):
             self.playing.pause = pause
             self.playing.done.set()
             self.playing = None
+
+
+class OperationReplies(QObject):
+    """界面只保留当前这次操作。模型回复和超时计时器，先到的生效。"""
+    def __init__(self, pet):
+        super().__init__(pet)
+        self.pet = pet
+        self.dialogue = pet.panel.dialogue
+        self.policy = Feedback()
+        self.waiting = ""
+        self.pending = None
+        self.last_line = {}
+        self.settle = QTimer(self)
+        self.settle.setSingleShot(True)
+        self.settle.timeout.connect(self._settled)
+        self.deadline = QTimer(self)
+        self.deadline.setSingleShot(True)
+        self.deadline.timeout.connect(self._timeout)
+        pet.worker.feedback_ready.connect(self._finish)
+
+    def _chatting(self):
+        d = self.dialogue
+        return bool(d.lines or d.playing or d.held or
+                    (d.current and turns.time_query(d.current) != "同步时间"))
+
+    def _busy(self):
+        return (self._chatting() or self.pet.panel.entry.drafting()
+                or not self.pet.isVisible() or self.pet.worker.check_job is not None)
+
+    def interrupt(self):
+        """新的操作或聊天优先，已经过时的外观评价不再显示。"""
+        if self.waiting:
+            self.policy.observe(self.waiting)
+            self.waiting = ""
+            self.settle.stop()
+        if self.pending and not self.pending.event.startswith("sync_"):
+            self.pet.worker.feedback_cancel.set()
+            self.pending = None
+            self.deadline.stop()
+
+    def size_changing(self):
+        """滑块预览已经改变外观，不能让上一次的结果在松手前冒出来。"""
+        if self.waiting in ("larger", "smaller") or (self.pending and self.pending.event in ("larger", "smaller")):
+            self.interrupt()
+        self.pet.bubbles.dismiss_size()
+
+    def react(self, event):
+        if self.pet.worker.closing.is_set():
+            return
+        self.interrupt()
+        if event.startswith("sync_"):
+            self._decide(event)
+        elif self.dialogue.sync_pending or self._busy():
+            self.policy.observe(event)
+        else:
+            # 等连续变更稳定下来，只对最后一次结果做决定。
+            self.waiting = event
+            self.settle.start(750)
+
+    def _settled(self):
+        event, self.waiting = self.waiting, ""
+        if event:
+            self._decide(event)
+
+    def _decide(self, event):
+        root = self.pet.settings.parent
+        mood = emotions.load_mood(root, beijing_now())
+        manual = event.startswith("sync_")
+        preference = 0 if manual else self.pet.bubbles.operation_preference()
+        plan = self.policy.plan(event, mood, busy=self._busy(), preference=preference)
+        if not plan:
+            return
+        self.pending = plan
+        # 断网或关闭校时时立即说明事实，不为解释失败再等一次网络。
+        local = (event in ("sync_failed", "sync_disabled") or self._chatting()
+                 or (manual and not self.dialogue.sync_pending))
+        if not local and self.pet.worker.request_feedback(root, plan, mood):
+            self.deadline.start(3500)
+        else:
+            self._finish(plan, "")
+
+    def _timeout(self):
+        if self.pending:
+            self.pet.worker.feedback_cancel.set()
+            self._finish(self.pending, "")
+
+    def _finish(self, plan, line):
+        if plan is not self.pending or self.pet.worker.closing.is_set():
+            return
+        self.pending = None
+        self.deadline.stop()
+        panel = self.pet.panel
+        manual = plan.event.startswith("sync_")
+        in_chat = manual and self.dialogue.sync_pending
+        if in_chat:
+            self.dialogue.sync_pending = False
+            self.dialogue.refresh()
+        elif not manual and self._busy():
+            return
+        if not line or line == self.last_line.get(plan.event):
+            line = plan.fallback
+        self.last_line[plan.event] = line
+        if in_chat and panel.isVisible() and not panel.reading_page() and not self._chatting():
+            panel.add_bubble(line)
+        else:
+            self.pet.bubbles.operation(plan.event, line)
+
+    def stop(self):
+        self.settle.stop()
+        self.deadline.stop()
+        self.pending = None
+        self.waiting = ""

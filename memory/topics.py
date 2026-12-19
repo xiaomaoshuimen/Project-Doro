@@ -232,11 +232,18 @@ def hint(state, names, now, *, allowed=None, liking=None):
     return "、".join(cues) + "。仅供理解本轮，不推断喜好或经历，不主动转移话题。\n"
 
 
-def describe(state, now, name="", *, liking=None):
-    """只在用户主动查询时显示。"""
+def visible_rows(state, now, *, liking=None):
+    """终端和桌宠共用话题排序，封存的话题不参与展示。"""
     def score(label):
         return importance(state, label, now, liking(label) if liking else 50)
 
+    names = sorted((n for n in state if not blocked(state, n)), key=score, reverse=True)
+    return [(n, f"{state[n]['count']} 轮 · {state[n]['days']} 天" +
+             ("（已沉寂）" if _age(state[n], now) >= 30 else "")) for n in names[:10]]
+
+
+def describe(state, now, name="", *, liking=None):
+    """只在用户主动查询时显示。"""
     if name:
         if name not in state:
             name = next((key for key in state if PATTERNS[key].fullmatch(name)), name)
@@ -246,13 +253,12 @@ def describe(state, now, name="", *, liking=None):
             return "这个话题已封存。明确说「可以聊" + name + "了」可恢复。"
         row = state[name]
         links = "、".join(related(state, name, now)) or "暂无"
+        score = importance(state, name, now, liking(name) if liking else 50)
         return (f"{name} · 共 {row['count']} 轮，主动提起 {row['own']} 轮，涉及 {row['days']} 天\n"
-                f"重要度 {score(name):.0f}，紧急度 {urgency(state, name, now):.0f}\n"
+                f"重要度 {score:.0f}，紧急度 {urgency(state, name, now):.0f}\n"
                 f"近期关联 · {links}")
-    names = sorted((n for n in state if not blocked(state, n)),
-                   key=score, reverse=True)
-    if not names:
+    rows = visible_rows(state, now, liking=liking)
+    if not rows:
         return "还没有可显示的话题。"
-    lines = [f"{n} · {state[n]['count']} 轮 · {state[n]['days']} 天" +
-             ("（已沉寂）" if _age(state[n], now) >= 30 else "") for n in names[:10]]
-    return "\n".join(lines) + "\n输入「话题详情 " + names[0] + "」查看详情。"
+    lines = [f"{title} · {text}" for title, text in rows]
+    return "\n".join(lines) + "\n输入「话题详情 " + rows[0][0] + "」查看详情。"

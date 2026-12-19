@@ -138,3 +138,4 @@ class HistoryPage(QWidget):
         if answer != QMessageBox.Yes:
             return False
         history_store.relocate(self.root, self.target)
+        self.pet.bubbles.clear(reset_habits=True)

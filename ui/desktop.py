@@ -10,12 +10,17 @@ from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QMovie, QPainte
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon, QWidget
 
+from ui.dialogue import OperationReplies
+from ui.bubble_flow import BubbleFlow
+from ui.hint_bubble import HintBubble
 from character.identity import NAME
 from core.initiative import acknowledge, quiet
 from time_system.network_clock import beijing_now
+from time_system.time_chat import time_query
 from ui.personality_ui import DiagnosticsDialog, confirm_proactive, show_profile
 from ui.settings import require_idle
-from ui.settings.appearance import sprite_height, valid_size
+from ui.settings.awareness import DesktopAwareness
+from ui.settings.appearance import MAXIMUM, install_size_control, sprite_height, valid_size
 from ui.settings.background import load_background
 from ui.settings.window import SettingsDialog
 from services import config, diagnostics
@@ -47,12 +52,22 @@ def covered_areas(box, obstacles):
     return tuple(rect.width() * rect.height() for rect in overlaps)
 
 
-def menu_position(pet, size, area, click, panel=None):
+def side_position(frame, row, size, area, obstacles):
+    """让子菜单紧贴主菜单的对应行，选出遮挡最少的一侧。"""
+    xs = (frame.right() + 1, frame.left() - size.width())
+    ys = (row.top(), row.bottom() + 1 - size.height())
+    boxes = (QRect(clamp(QPoint(x, y), size, area), size) for x in xs for y in ys)
+    return min(boxes, key=lambda box: covered_areas(box, [frame, *obstacles]))
+
+
+def menu_position(pet, size, area, click, panel=None, preview=None, side=None):
     """优先避开桌宠和可见聊天窗，再选离右键点击处近的位置。坐标均为屏幕坐标。"""
     gap = 8
     obstacles = [pet]
     if panel is not None:
         obstacles.append(panel)
+    if preview is not None:
+        obstacles.append(preview)
 
     # 菜单可与鼠标对齐，也可以靠在任一窗口的左、右、上、下。
     xs = [click.x() - size.width() // 2]
@@ -60,10 +75,19 @@ def menu_position(pet, size, area, click, panel=None):
     for rect in obstacles:
         xs.extend((rect.left() - size.width() - gap, rect.right() + 1 + gap))
         ys.extend((rect.top() - size.height() - gap, rect.bottom() + 1 + gap))
+    if side:
+        row, child = side
+        # 桌宠左右空间不足时，让滑块靠在桌宠上方或下方。
+        body = preview if preview is not None else pet
+        ys.extend((body.top() - gap - row.bottom() - 1, body.bottom() + 1 + gap - row.top()))
 
     def score(pos):
         menu = QRect(pos, size)
-        return (*covered_areas(menu, obstacles), (menu.center() - click).manhattanLength())
+        covers = covered_areas(menu, obstacles)
+        if side and not any(covers):
+            box = side_position(menu, row.translated(pos), child, area, obstacles)
+            covers += covered_areas(box, [menu, *obstacles])
+        return (*covers, (menu.center() - click).manhattanLength())
 
     candidates = (clamp(QPoint(x, y), size, area) for x in xs for y in ys)
     return min(candidates, key=score)
@@ -83,7 +107,7 @@ def read_settings(path, *, current=None):
     return options
 
 
-class LookMenu(QMenu):
+class SideMenu(QMenu):
     """子菜单紧贴主菜单，给鼠标留出连续的移动路径。"""
 
     def showEvent(self, event):
@@ -95,15 +119,12 @@ class LookMenu(QMenu):
         area = menu.screen().availableGeometry()
         frame = menu.frameGeometry()
         row = menu.actionGeometry(self.menuAction()).translated(menu.mapToGlobal(QPoint()))
-        # 从菜单项旁边横向进入子菜单。向上或向下对齐，可以避开聊天窗。
-        xs = (frame.right() + 1, frame.left() - self.width())
-        ys = (row.top(), row.bottom() + 1 - self.height())
-        obstacles = [frame, pet.frameGeometry()]
+        obstacles = [pet.frameGeometry()]
         if pet.panel.isVisible():
             obstacles.append(pet.panel.frameGeometry())
+        obstacles.append(pet.size_preview_bounds(area))
 
-        options = (clamp(QPoint(x, y), self.size(), area) for x in xs for y in ys)
-        self.move(min(options, key=lambda pos: covered_areas(QRect(pos, self.size()), obstacles)))
+        self.move(side_position(frame, row, self.size(), area, obstacles).topLeft())
 
 
 class Pet(QWidget):
@@ -137,13 +158,12 @@ class Pet(QWidget):
         self.drag_origin = None
         self.dragged = False
         self.panel = ChatPanel(self.art, LOOKS[self.look][2])
+        self.panel.menu.pet_bounds = self.frameGeometry
         load_background(self.panel, settings.parent)
         self.tray = None
         self.update_icon()
-        self.hint = ""
-        self.hint_timer = QTimer(self)
-        self.hint_timer.setSingleShot(True)
-        self.hint_timer.timeout.connect(lambda: self.notify(""))
+        self.hint_bubble = HintBubble(self)
+        self.pressed_hint = None
         # 动图自己控制每帧的播放时长。只让桌宠重绘，头像保持静止。
         self.movie = QMovie(str(LOOKS["doro"][1]), parent=self)
         self.movie.setCacheMode(QMovie.CacheAll)
@@ -154,6 +174,9 @@ class Pet(QWidget):
         self.connected = False
         self.unread = False
         self.worker = worker
+        self.feedback = OperationReplies(self)
+        self.awareness = DesktopAwareness(self, initial["awareness"]["enabled"])
+        self.bubbles = BubbleFlow(self)
         self.worker.ready.connect(self.ready)
         self.worker.connection_changed.connect(self.connection_changed)
         self.worker.playing.connect(self.play)
@@ -162,12 +185,17 @@ class Pet(QWidget):
         self.worker.confirm.connect(self.confirm)
         self.worker.greeting_ready.connect(self.receive_greeting)
         self.worker.page_ready.connect(self.receive_page)
+        self.worker.operation_result.connect(self.react)
         self.panel.sessions_view.remove_requested.connect(self.delete_from_list)
         self.panel.entry.textChanged.connect(self.worker.cancel_greeting)
         self.panel.entry.composing.connect(self.worker.cancel_greeting)
         self.panel.submitted.connect(self.worker.cancel_greeting)
+        self.panel.submitted.connect(self.feedback.interrupt)
+        self.panel.submitted.connect(self.awareness.tell)
+        self.panel.submitted.connect(self.bubbles.submitted)
         self.panel.submitted.connect(self.worker.inbox.put)
         self.panel.profile_requested.connect(self.open_profile)
+        self.panel.diagnostics_requested.connect(self.open_diagnostics)
         self.panel.settings_requested.connect(self.open_settings)
         self.set_size(options.get("size"), save=False)
         xy = [options.get("x"), options.get("y")]
@@ -209,22 +237,37 @@ class Pet(QWidget):
             self.motion = True  # 主动选择动态形象时开始播放，重启仍沿用上次的暂停状态。
         self.panel.set_avatar(art, crop)
         self.update_icon()
-        self.set_size(self.size_name)
+        saved = self.set_size(self.size_name)
         self.sync_motion()
+        if saved:
+            self.react("appearance")
+
+    def dimensions(self, name):
+        height = round(sprite_height(name) * LOOKS[self.look][3])
+        width = round(height * self.art.width() / self.art.height())
+        return QSize(width, height), QSize(max(166, width + 18), height + 60)
+
+    def size_preview_bounds(self, area):
+        """提前给最大预览留位置，拖动滑块时菜单不用跟着移动。"""
+        _, frame = self.dimensions(MAXIMUM)
+        corner = self.pos() + QPoint(self.width() // 2 - frame.width() // 2, self.height() - frame.height())
+        return QRect(clamp(corner, frame, area), frame)
 
     def set_size(self, name, save=True):
-        self.size_name = valid_size(name)
+        size = valid_size(name)
+        if getattr(self, "size_name", size) != size:
+            self.feedback.size_changing()
+        self.size_name = size
         base = self.pos() + QPoint(self.width() // 2, self.height())
-        height = round(sprite_height(self.size_name) * LOOKS[self.look][3])
-        width = round(height * self.art.width() / self.art.height())
-        self.setFixedSize(max(166, width + 18), height + 60)
-        self.sprite_size = QSize(width, height)
+        self.sprite_size, frame = self.dimensions(self.size_name)
+        self.setFixedSize(frame)
+        self.hint_bubble.arrange()
         # 静态图预先缩小到适合高分屏显示的大小。
-        self.sprite = self.art.scaledToHeight(height * 2, Qt.SmoothTransformation)
+        self.sprite = self.art.scaledToHeight(self.sprite_size.height() * 2, Qt.SmoothTransformation)
+        self.update()
         if save:
             self.move_with_panel(base - QPoint(self.width() // 2, self.height()))
-            self.save_settings()
-        self.update()
+            return self.save_settings()
 
     def reset_position(self, save=True):
         area = QGuiApplication.primaryScreen().availableGeometry()
@@ -266,13 +309,16 @@ class Pet(QWidget):
         else:
             self.show_panel()
 
+    @property
+    def hint(self):
+        return self.hint_bubble.text
+
     def notify(self, text):
-        self.hint = text
-        if text:
-            self.hint_timer.start(5200)
-        else:
-            self.hint_timer.stop()
-        self.update()
+        self.bubbles.visible = None
+        self.hint_bubble.show_text(text)
+
+    def react(self, event):
+        self.feedback.react(event)
 
     def ready(self, opening, connected):
         self.connected = connected
@@ -319,8 +365,9 @@ class Pet(QWidget):
     def clear_chat_view(self):
         """已成功切换或清空对话。丢弃旧气泡和续说状态，保留输入框草稿。"""
         self.worker.cancel_greeting()
-        self.worker.greeting = None
+        self.bubbles.clear(reset_habits=True)
         self.panel.clear_messages()
+        self.panel.dialogue.sync_pending = False
         self.panel.dialogue.expiry.stop()
         self.panel.dialogue.expire()
         self.unread = False
@@ -374,6 +421,8 @@ class Pet(QWidget):
             self.panel.show_page(name, data, keyword)
 
     def answered(self, text):
+        if text and time_query(self.panel.dialogue.current) == "同步时间":
+            self.panel.dialogue.sync_pending = False  # 指令本身遇到错误，未能启动校时。
         if self.deleting_session:
             self.deleting_session = False
             self.reset_after = False
@@ -439,17 +488,6 @@ class Pet(QWidget):
             frame = self.movie.currentPixmap()
         w, h = self.sprite_size.width(), self.sprite_size.height()
         p.drawPixmap(round(mid - w / 2), 48, w, h, frame)
-        if self.hint:
-            font = QFont("Microsoft YaHei UI")
-            font.setPixelSize(13)
-            p.setFont(font)
-            w = p.fontMetrics().horizontalAdvance(self.hint) + 30
-            rect = QRectF(mid-w/2, 4, w, 32)
-            p.setBrush(QColor(250, 253, 255, 248))
-            p.setPen(QPen(QColor("#cde4ff"), 1))
-            p.drawRoundedRect(rect, 16, 16)
-            p.setPen(QColor("#244b80"))
-            p.drawText(rect, Qt.AlignCenter, self.hint)
         if self.unread:
             p.setPen(QPen(QColor("white"), 2))
             p.setBrush(QColor("#3385ff"))
@@ -467,7 +505,11 @@ class Pet(QWidget):
         self.sync_motion()
 
     def hideEvent(self, event):
+        self.pressed_hint = None
         self.worker.cancel_greeting()
+        self.awareness.activity.reset()
+        if self.awareness.enabled:
+            self.worker.contact = False
         self.movie.setPaused(True)
         self.panel.hide()
 
@@ -477,10 +519,14 @@ class Pet(QWidget):
         self.motion = not self.motion
         self.sync_motion()
         self.update()
-        self.save_settings()
+        if self.save_settings():
+            self.react("motion_on" if self.motion else "motion_off")
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self.pressed_hint = None
+            if self.hint_bubble.hit(event.position()):
+                self.pressed_hint = (self.hint, self.bubbles.visible)
             self.drag_origin = event.globalPosition().toPoint()
             self.original_pos = self.pos()
             self.dragged = False
@@ -496,10 +542,16 @@ class Pet(QWidget):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.drag_origin is not None:
+            hint, self.pressed_hint = self.pressed_hint, None
             self.drag_origin = None
             self.setCursor(Qt.PointingHandCursor)
             if self.dragged:
                 self.save_settings()
+            elif hint:
+                same = self.hint_bubble.hit(event.position()) and self.hint == hint[0] and self.bubbles.visible is hint[1]
+                self.show_panel()
+                if same:
+                    self.bubbles.click(hint[1])
             else:
                 self.toggle_panel()
 
@@ -517,6 +569,8 @@ class Pet(QWidget):
         self.greeting_timer.stop()
         self.rules = rules
         self.proactive = rules["enabled"]
+        if not self.proactive:
+            self.bubbles.clear()
         if self.proactive and self.connected:
             self.greeting_timer.start()
 
@@ -537,8 +591,7 @@ class Pet(QWidget):
         # 设置可以从桌宠右键菜单打开，关闭旧快照，避免继续显示已删除的记忆。
         self.panel.close_page()
         dialog = SettingsDialog(self)
-        if dialog.exec():
-            self.notify("设置已保存")
+        dialog.exec()
         dialog.deleteLater()
 
     def open_diagnostics(self):
@@ -548,11 +601,14 @@ class Pet(QWidget):
         dialog.deleteLater()
 
     def can_greet(self):
-        return self.proactive and self.connected and self.is_idle()
+        return self.proactive and self.connected and self.is_idle() and self.awareness.can_contact()
 
     def is_idle(self):
         return (self.isVisible() and not self.panel.busy
-                and not self.panel.reading_page()
+                and self.drag_origin is None and QApplication.activePopupWidget() is None
+                and not self.panel.dialogue.sync_pending
+                and not self.feedback.pending and not self.feedback.waiting
+                and not self.panel.reading_page() and not self.panel.menu.isVisible()
                 and not self.panel.entry.drafting() and not self.panel.dialogue.held
                 and not quiet(beijing_now(), self.rules) and QApplication.activeModalWidget() is None)
 
@@ -568,16 +624,28 @@ class Pet(QWidget):
             self.worker.request_greeting(self.settings.parent, thinking=True)
 
     def check_greeting(self):
-        if self.can_greet():
-            self.worker.request_greeting(self.settings.parent)
+        try:
+            if self.proactive and self.bubbles.reconsider():
+                return
+            if self.can_greet() and not self.hint:
+                self.worker.request_greeting(self.settings.parent)
+        except (OSError, ValueError, RecursionError) as error:
+            self.bubbles.waiting = None
+            diagnostics.record("greeting", error)
 
     def receive_greeting(self, draft):
         job = self.worker.check_job
         self.worker.check_job = None
-        if not draft or job is None or job.is_set() or not self.can_greet():
+        if not draft or job is None or job.is_set() or not self.proactive or not self.connected or not self.is_idle():
             return
         try:
-            notice = acknowledge(self.settings.parent, draft)
+            busy = not self.awareness.can_contact()
+            if hasattr(draft, "hints"):
+                self.bubbles.offer(draft, busy=busy or bool(self.hint))
+                return
+            if busy:
+                return
+            notice = acknowledge(self.settings.parent, draft, desktop=True)
         except (OSError, ValueError, RecursionError) as error:
             diagnostics.record("greeting", error)
             return
@@ -595,7 +663,7 @@ class Pet(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(MENU_STYLE)
         menu.addAction(f"和 {NAME} 聊天", self.show_panel)
-        looks = LookMenu("切换形象", menu)
+        looks = SideMenu("切换形象", menu)
         menu.addMenu(looks)
         for key, (name, path, _, _) in LOOKS.items():
             kind = "动态" if key == "doro" else "静态"
@@ -604,6 +672,9 @@ class Pet(QWidget):
             action.setChecked(self.look == key)
             action.setEnabled(path.is_file())
             action.triggered.connect(lambda checked, selected=key: self.switch_look(selected))
+        menu.size_menu = SideMenu("调整大小", menu)
+        menu.addMenu(menu.size_menu)
+        install_size_control(menu.size_menu, self)
         if self.look == "doro":
             menu.addAction("暂停动画" if self.motion else "恢复动画", self.toggle_motion)
         menu.addAction("设置", self.open_settings)
@@ -612,7 +683,6 @@ class Pet(QWidget):
         proactive.setCheckable(True)
         proactive.setChecked(self.proactive)
         proactive.triggered.connect(self.set_proactive)
-        menu.addAction("运行诊断", self.open_diagnostics)
         menu.addSeparator()
         menu.addAction("回到右下角", self.home)
         if self.tray:
@@ -633,7 +703,10 @@ class Pet(QWidget):
         click = event.globalPos()
         screen = QGuiApplication.screenAt(click) or self.screen()
         panel = self.panel.frameGeometry() if self.panel.isVisible() else None
-        pos = menu_position(self.frameGeometry(), menu.sizeHint(), screen.availableGeometry(), click, panel)
+        area = screen.availableGeometry()
+        side = menu.actionGeometry(menu.size_menu.menuAction()), menu.size_menu.sizeHint()
+        pos = menu_position(self.frameGeometry(), menu.sizeHint(), area, click, panel,
+                            self.size_preview_bounds(area), side)
         menu.exec(pos)
         menu.deleteLater()
 
@@ -660,6 +733,9 @@ class Pet(QWidget):
         QApplication.quit()
 
     def shutdown(self):
+        self.bubbles.clear()
+        self.feedback.stop()
+        self.awareness.timer.stop()
         self.greeting_timer.stop()
         self.thinking_timer.stop()
         self.panel.dialogue.expiry.stop()
@@ -688,7 +764,7 @@ def single_instance(app):
 
 
 def report_ui_error():
-    QMessageBox.warning(None, f"{NAME} · 操作中断", "本次界面操作未完成，请右键 Doro 查看「运行诊断」。")
+    QMessageBox.warning(None, f"{NAME} · 操作中断", "本次界面操作未完成，请在聊天框输入「查看诊断」。")
 
 
 def main():

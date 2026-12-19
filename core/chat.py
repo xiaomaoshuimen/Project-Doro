@@ -11,14 +11,15 @@ from openai import APIConnectionError, APIStatusError
 from services.billing import record_usage
 from memory import lifecycle
 from memory.conversations import append_turn, commit, current, flatten, load_book, messages, recent_turns
-from character import emotions, expression, growth, personality, thoughts
+from character import emotions, expression, growth, interests, needs, personality, thoughts
 from character.identity import NAME
 from core.initiative import latest_turn
+from core import decisions
 from core.interaction import ask, say, deliver, reply_parts
-from core.turns import confirmed_text, control, is_local, is_query
+from core.turns import BubbleReply, confirmed_text, control, is_local, is_query
 from core.commands import handle_local_command, set_usage_display, show_welcome
 from memory.prompt import Reaction
-from memory.long_term import load_memory, save_suggestions
+from memory.long_term import PRIVATE, load_memory, save_suggestions
 from core.model import Connection, close_client, create_client, generate_reply, open_client
 from time_system.network_clock import beijing_now
 from services.price_update import start_auto_update
@@ -32,7 +33,8 @@ from time_system.session import TimeSession
 HISTORY_FILE = storage.DATA_DIR / storage.HISTORY
 
 
-def chat(client, *, show_help=True, online_time=False, greeting=None, on_connection=None):
+def chat(client, *, show_help=True, online_time=False, greeting=None, on_connection=None,
+         contact=None, on_sync_result=None):
     root = HISTORY_FILE.parent
     try:
         book = load_book(active_path(root))
@@ -45,8 +47,12 @@ def chat(client, *, show_help=True, online_time=False, greeting=None, on_connect
     if warning:
         diagnostics.record("config")
         say(warning)
-    with TimeSession(root / storage.TIME_STATS, online=online_time,
-                     sync_settings=settings["time"]) as session:
+    def life_tick(now, *, offline=False):
+        state = needs.tick(root, now, offline=offline)
+        decisions.tick(root, now, state, offline=offline, contact=bool(contact and contact()))
+
+    with TimeSession(root / storage.TIME_STATS, online=online_time, on_tick=life_tick,
+                     sync_settings=settings["time"], on_sync_result=on_sync_result) as session:
         if session.warning:
             say(session.warning)
         link = Connection(client, root, on_connection, automatic=online_time)
@@ -139,7 +145,7 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
 
     # 用发送时的价格，避免等待期间跨越计价时段。
     now = beijing_now()
-    mood = emotions.load_mood(link.root, now)
+    mood = needs.current_mood(link.root, now)
     profile = growth.load(link.root) if memory and memory["mode"] != "暂停" else None
     rows = recent_turns(book, memory, model["context_turns"])
     history, previous = prepare_context(book, memory, rows, message, greeting, now, profile)
@@ -147,6 +153,7 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
     focus = growth.assess(profile, text, now, history)
     prompt_memory = lifecycle.relevant_memory(memory, message, profile)
     cue = lifecycle.cue(text) or focus.cue
+    cue += decisions.interrupt(link.root, now, text, focus.importance)
     # 问候可能不携带历史。只在本地看近三轮是否说过相似的话，不把过滤掉的对话重新发送。
     closing = lifecycle.signal(text) != "活跃" and not lifecycle.sharing_result(text)
     tone = personality.reply_tone(text, [row["assistant"] for row in rows[-3:]], now.hour, closing=closing)
@@ -257,6 +264,10 @@ def present(turn, root, book, session):
     # 完整送达后再提交附加信息，避免根据未说出口的内容改变记忆和心情。
     if turn.suggestions is None:  # 模型输出截断，只保留读到的文字。
         return None
+    # 完整显示并保存才算一次交流。只传已有的数值，不复制原话、主题或用户信息。
+    affinity = 50
+    if turn.profile and turn.plan and turn.plan.topic:
+        affinity = interests.affinity(turn.profile["interests"], turn.plan.topic)
     if turn.mood is not None and turn.reaction is not None:
         emotions.record_event(root, replied_at, turn.reaction.changes, praised=turn.reaction.praised)
     text = confirmed_text(message)
@@ -264,10 +275,18 @@ def present(turn, root, book, session):
     # 一次测试不进入长期记忆。结束普通话题仍可保留用户明确分享的事实。
     if not (state == "结束" and "测试" in text) and state != "封存":
         save_suggestions(root / storage.MEMORIES, turn.memory, text, turn.suggestions, start)
-    if state not in ("结束", "暂停"):
+    if state not in ("结束", "暂停") and turn.topic.state not in ("结束", "暂停"):
         growth.learn(root, turn.profile, turn.history, replied_at, turn.reaction)
-    thoughts.finish(root, book, turn.memory, turn.profile, replied_at, turn.plan,
-                    turn.topic, turn.reply, turn.idea)
+    created = thoughts.finish(root, book, turn.memory, turn.profile, replied_at, turn.plan,
+                              turn.topic, turn.reply, turn.idea)
+    satisfaction = needs.satisfaction(turn.reaction.changes if turn.reaction else {})
+    needs.record(root, replied_at, "聊天", affinity=affinity, new_idea=created, satisfaction=satisfaction,
+                 tendency=turn.plan.tendency if turn.plan else 0)
+    if (turn.memory and turn.memory["mode"] == "自动" and turn.topic.state == "活跃"
+            and not PRIVATE.search(text) and not growth.SKIP.search(text)):
+        decisions.complete(root, replied_at, "聊天", satisfaction=satisfaction,
+                           important=turn.importance >= 80, idea=created,
+                           curious=bool(turn.reaction and turn.reaction.changes.get("好奇", 0) > 0))
     return None
 
 
@@ -290,7 +309,13 @@ def prepare_context(book, memory, rows, message, greeting, now, profile):
     selected = lifecycle.select(rows, message, now, profile)
     history = flatten(selected)
     notice = greeting() if greeting else None
-    if notice and not lifecycle.is_greeting(message) and lifecycle.signal(message) == "活跃":
+    if isinstance(notice, BubbleReply):
+        turn = latest_turn(book, memory)
+        if (memory and memory["mode"] != "暂停" and lifecycle.signal(message) == "活跃"
+                and not lifecycle.is_greeting(message) and (notice.pos is None or
+                    (turn and turn["pos"] == notice.pos and lifecycle.can_follow(turn, now, profile)))):
+            add_message(history, "assistant", notice.context())
+    elif notice and not lifecycle.is_greeting(message) and lifecycle.signal(message) == "活跃":
         turn = latest_turn(book, memory)
         if (turn and turn["pos"] == notice[0] and not lifecycle.NAG.search(notice[1])
                 and (turn in selected or lifecycle.can_follow(turn, now, profile))):

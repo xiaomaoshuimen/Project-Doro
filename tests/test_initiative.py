@@ -8,9 +8,9 @@ from unittest.mock import Mock, patch
 
 from services import billing, config
 from memory import conversations
-from core import initiative
+from core import decisions, initiative
 from time_system import network_clock
-from character import emotions, personality
+from character import emotions, needs, personality
 from time_system.network_clock import BEIJING
 from services.storage import save_json
 
@@ -41,6 +41,37 @@ class InitiativeTests(unittest.TestCase):
 
     def attempt(self):
         return initiative.check(self.client, self.root, lambda: False)
+
+    def test_desktop_rechecks_intention_at_delivery(self):
+        with patch.object(decisions.decision_policy, "choose",
+                          return_value=("主动交流", {"主动交流": 75}, "想聊聊天")):
+            decisions.tick(self.root, NOW, needs.tick(self.root, NOW), contact=True)
+        draft = self.attempt()
+        self.assertIsNotNone(draft)
+        decisions.interrupt(self.root, NOW, "我很难过", 88)
+        self.assertIsNone(initiative.acknowledge(self.root, draft, desktop=True))
+        self.assertEqual(initiative.read_ledger(self.path)["sent"], 0)
+
+    def test_quiet_blocks_proactive_only_and_feedback_waits_for_delivery(self):
+        def social():
+            return next(row["value"] for row in needs.snapshot(self.root, NOW)["items"]
+                        if row["name"] == "社交")
+
+        before = social()
+        with patch.object(needs, "wants_quiet", return_value=True):
+            self.assertIsNone(self.attempt())
+        self.client.with_options.assert_not_called()
+        self.assertFalse(self.path.exists())
+        draft = self.attempt()
+        self.assertEqual(social(), before)
+        with patch.object(needs, "wants_quiet", return_value=True):
+            self.assertIsNone(initiative.acknowledge(self.root, draft))
+        self.assertEqual(social(), before)
+        self.assertIsNotNone(initiative.acknowledge(self.root, draft))
+        after = social()
+        self.assertLess(after, before)
+        self.assertIsNone(initiative.acknowledge(self.root, draft))
+        self.assertEqual(social(), after)
 
     def test_delivered_and_backoff_across_restart(self):
         before = self.history.read_bytes()

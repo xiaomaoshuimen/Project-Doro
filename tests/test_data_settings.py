@@ -6,10 +6,10 @@ from tests import test_pet as desktop
 from memory.conversations import load_book
 from memory.long_term import load_memory
 from services import history_store, storage
-from ui.settings.window import MODULES, SettingsDialog
+from ui.settings.window import SettingsDialog
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMessageBox, QPushButton
 
 
 class TestDataSettings(unittest.TestCase):
@@ -26,12 +26,12 @@ class TestDataSettings(unittest.TestCase):
         self.enterContext(patch.object(QMessageBox, "warning"))
         self.start()
 
-    def settings(self, index):
+    def settings(self, title):
         dialog = SettingsDialog(self.pet)
         self.addCleanup(dialog.deleteLater)
-        title, _, _, factory = MODULES[index]
-        dialog.open_page(title, factory)
         dialog.show()
+        rows = {row.accessibleName(): row for row in dialog.findChildren(QPushButton, "row")}
+        rows[title].click()
         self.app.processEvents()
         return dialog
 
@@ -48,7 +48,7 @@ class TestDataSettings(unittest.TestCase):
         original = active.read_bytes()
         memories = self.memory.read_bytes()
         count = self.panel.bubbles.count()
-        dialog = self.settings(2)
+        dialog = self.settings("聊天记录")
         with patch.object(self.panel, "confirm_delete", return_value=False) as ask:
             dialog.page.clear_button.click()
             self.wait(lambda: not self.panel.busy)
@@ -79,7 +79,7 @@ class TestDataSettings(unittest.TestCase):
         self.model.reset_mock()
         original = self.history.read_bytes()
         before = load_memory(self.memory)
-        dialog = self.settings(3)
+        dialog = self.settings("长期记忆")
         page = dialog.page
         page.search.setText("绿茶")
         self.app.processEvents()
@@ -102,7 +102,7 @@ class TestDataSettings(unittest.TestCase):
 
     def test_real_clear_dialog_defaults_to_cancel_and_failure_keeps_view(self):
         self.send("留住这轮")
-        dialog = self.settings(2)
+        dialog = self.settings("聊天记录")
         before = self.history.read_bytes()
         count = self.panel.bubbles.count()
         seen = []
@@ -135,7 +135,7 @@ class TestDataSettings(unittest.TestCase):
         self.assertIsNone(self.pet.clearing_history)
 
     def test_empty_search_restore_and_small_layout(self):
-        dialog = self.settings(3)
+        dialog = self.settings("长期记忆")
         self.assertFalse(dialog.apply.isEnabled())
         self.assertFalse(dialog.page.editor.isEnabled())
         self.assertFalse(dialog.page.delete_button.isEnabled())
@@ -143,7 +143,7 @@ class TestDataSettings(unittest.TestCase):
         dialog.reject()
         self.send("记住 我喜欢音乐")
         self.send("记住 我喜欢写日记")
-        dialog = self.settings(3)
+        dialog = self.settings("长期记忆")
         page = dialog.page
         self.assertLess(page.list.geometry().bottom(), page.undo.geometry().top())
         page.search.setText("森林")
@@ -166,7 +166,7 @@ class TestDataSettings(unittest.TestCase):
     def test_memory_confirmations_default_to_cancel(self):
         self.send("记住 我喜欢画画")
         before = self.memory.read_bytes()
-        page = self.settings(3).page
+        page = self.settings("长期记忆").page
         seen = []
 
         def press_return():
@@ -191,7 +191,7 @@ class TestDataSettings(unittest.TestCase):
         self.send("旅行是我的爱好")
         self.model.reset_mock()
         history = self.history.read_bytes()
-        dialog = self.settings(3)
+        dialog = self.settings("长期记忆")
         page = dialog.page
         # Qt 信号槽里的异常可能只交给 excepthook，普通 unittest 不会报失败。
         with (patch.object(page, "confirm_delete", return_value=True) as ask,
@@ -228,7 +228,7 @@ class TestDataSettings(unittest.TestCase):
     def test_memory_delete_rechecks_after_confirmation_and_preserves_failed_writes(self):
         self.send("记住 我喜欢画画")
         before = self.memory.read_bytes()
-        page = self.settings(3).page
+        page = self.settings("长期记忆").page
         with (patch.object(page, "confirm_delete", return_value=True), patch("memory.long_term.say"),
               patch("memory.long_term.save_json", side_effect=OSError) as save):
             page.delete_button.click()
@@ -249,7 +249,7 @@ class TestDataSettings(unittest.TestCase):
 
     def test_pending_location_or_paused_reply_blocks_clear(self):
         self.send("一条消息")
-        dialog = self.settings(2)
+        dialog = self.settings("聊天记录")
         before = self.history.read_bytes()
         dialog.page.select(self.root / "别处")
         self.assertFalse(dialog.page.clear_button.isEnabled())
@@ -264,7 +264,7 @@ class TestDataSettings(unittest.TestCase):
         self.send("记住 我喜欢跑步")
         self.send("记住 我喜欢散步")
         original = self.memory.read_bytes()
-        dialog = self.settings(3)
+        dialog = self.settings("长期记忆")
         self.assertEqual(dialog.page.list.currentRow(), 0)
         for value in ("  ", "密码是测试内容", "长" * 181, "我喜欢散步"):
             with self.subTest(value=value):
@@ -280,7 +280,7 @@ class TestDataSettings(unittest.TestCase):
     def test_busy_or_stale_editor_cannot_overwrite_memory(self):
         self.send("记住 我喜欢画画")
         original = self.memory.read_bytes()
-        dialog = self.settings(3)
+        dialog = self.settings("长期记忆")
         dialog.page.editor.setPlainText("我喜欢看书")
         with patch.object(self.panel, "busy", True):
             dialog.save()

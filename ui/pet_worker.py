@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from queue import Queue
 from threading import Event, Thread
+from time import monotonic
 
 from character.identity import NAME
 from services import diagnostics
@@ -27,6 +28,8 @@ class ChatWorker(QObject):
     stopped = Signal(str)
     greeting_ready = Signal(object)
     page_ready = Signal(str, object, str)
+    operation_result = Signal(str)
+    feedback_ready = Signal(object, str)
     connection_changed = Signal(bool, str)
 
     def __init__(self):
@@ -42,6 +45,10 @@ class ChatWorker(QObject):
         self.link = None
         self.greeting = None
         self.check_job = None
+        self.feedback_thread = None
+        self.feedback_cancel = Event()
+        self.contact = False  # 界面只传是否方便聊天，不向后台传递窗口内容。
+        self.busy_until = 0
 
     def start(self):
         self.thread = Thread(target=self.run, daemon=True, name="doro-chat")
@@ -50,9 +57,12 @@ class ChatWorker(QObject):
     def stop(self):
         self.closing.set()
         self.cancel_greeting()
+        self.feedback_cancel.set()
         self.inbox.put(None)
         if self.thread:
             self.thread.join(timeout=1)
+        if self.feedback_thread:
+            self.feedback_thread.join(timeout=.3)
 
     def update_connection(self, link, notice):
         self.link = link
@@ -75,17 +85,54 @@ class ChatWorker(QObject):
         if self.check_job:
             self.check_job.set()
 
+    def request_feedback(self, root, plan, mood):
+        """只有界面选中的操作才可能请求模型，聊天线程不必等它。"""
+        if (not self.connected or self.client is None or self.closing.is_set()
+                or self.check_job or (self.feedback_thread and self.feedback_thread.is_alive())):
+            return False
+        self.feedback_cancel = Event()
+        self.feedback_thread = Thread(target=self._compose_feedback,
+                                      args=(self.client, root, plan, mood, self.feedback_cancel),
+                                      daemon=True, name="doro-feedback")
+        self.feedback_thread.start()
+        return True
+
+    def _compose_feedback(self, client, root, plan, mood, cancel):
+        from core import feedback
+        from core.interaction import channel
+        channel.write = lambda line: None
+
+        def cancelled():
+            return cancel.is_set() or self.closing.is_set() or self.client is not client
+
+        text = ""
+        try:
+            if not cancelled():
+                text = feedback.generate(client, root, plan.event, mood, plan.recent, cancelled=cancelled)
+        except Exception as error:
+            diagnostics.record("request", error)
+        finally:
+            if not self.closing.is_set():
+                self.feedback_ready.emit(plan, "" if cancelled() else text)
+
     def check_greeting(self, client, root, job, thinking=False):
-        from core import initiative, thinking as idle
+        from core import decisions, initiative, thinking as idle
+        from time_system.network_clock import beijing_now
         from core.interaction import channel
         from openai import APIConnectionError, APIStatusError
         channel.write = lambda line: None
         draft = None
+        action = "自主思考" if thinking else "主动交流"
+
+        def cancelled():
+            # 发出请求前和收到结果后都重新看意向，开始聊天或改变主意就丢弃旧任务。
+            return job.is_set() or not decisions.permits(root, beijing_now(), action)
+
         try:
             if thinking:
-                idle.check(client, root, job.is_set)
+                idle.check(client, root, cancelled)
             else:
-                draft = initiative.check(client, root, job.is_set)
+                draft = initiative.check(client, root, cancelled)
         except Exception as error:
             diagnostics.record("thoughts" if thinking else "greeting", error)
             link = self.link
@@ -127,6 +174,10 @@ class ChatWorker(QObject):
                     break
         return job.shown, job.pause
 
+    def take_greeting(self):
+        notice, self.greeting = self.greeting, None
+        return notice
+
     def run(self):
         from core.interaction import channel
         channel.write = self.lines.append
@@ -140,8 +191,9 @@ class ChatWorker(QObject):
                 self.client = client
                 self.connected = client is not None
                 try:
-                    chat(client, show_help=False, online_time=True, greeting=lambda: self.greeting,
-                         on_connection=self.update_connection)
+                    chat(client, show_help=False, online_time=True, greeting=self.take_greeting,
+                         contact=lambda: self.contact and self.connected and monotonic() >= self.busy_until,
+                         on_connection=self.update_connection, on_sync_result=self.operation_result.emit)
                 finally:
                     self.cancel_greeting()
                     self.client = None

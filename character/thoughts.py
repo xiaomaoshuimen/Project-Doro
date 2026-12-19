@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from threading import RLock
 
-from character import expression, personality, reflection
+from character import expression, needs, personality, reflection
 from memory import lifecycle, topics
 from memory.conversations import recent_turns
 from memory.long_term import PRIVATE
@@ -72,7 +72,10 @@ def save(root, state):
 
 def clear(root, *, reset_growth=False, closed=None):
     """切换对话、清空记录等操作不能重置当天已用次数和费用。"""
+    from core import decisions
+    from time_system.network_clock import beijing_now
     with LOCK:
+        decisions.clear_pending(root, beijing_now(), reset_growth=reset_growth)
         try:
             if not (root / storage.THOUGHTS).exists():
                 return True
@@ -111,6 +114,7 @@ def remember(state, note, topic, anchor, source, now):
         return
     candidates = [i for i in items if i["source"] != source] + [entry]
     state["items"] = sorted(candidates, key=lambda i: weight(i, now), reverse=True)[:MAX_IDEAS]
+    return entry in state["items"]
 
 
 def consume(state, item):
@@ -167,6 +171,7 @@ class Plan:
     propose: bool = False
     candidate: dict | None = None
     style: str = ""
+    tendency: int = 0
 
 
 def plan(root, book, memory, profile, now, rows, text, mood, focus, mode):
@@ -188,19 +193,21 @@ def plan(root, book, memory, profile, now, rows, text, mood, focus, mode):
         matching = [i for i in state["items"] if i["topic"] in names]
         choice = max(matching, key=lambda i: weight(i, now), default=None)
     habits = state["reflection"] if state["scope"] else reflection.new_state()
+    tendency = reflection.tendency(habits)
     score = expression.assess(text, now, rows, mood, profile, focus, previous=state["previous"],
-                              pending=bool(choice), tendency=reflection.tendency(habits))
+                              pending=bool(choice), tendency=tendency + needs.expression_bias(root, now))
     return Plan(score, names[0] if names else "",
                 bool(can_share and names and not choice and score >= 25),
-                choice if score >= 35 else None, reflection.hint(habits))
+                choice if score >= 35 else None, reflection.hint(habits), tendency)
 
 
 def finish(root, book, memory, profile, now, plan, topic, reply, note):
-    """收到并完整显示回复以后才能消费想法，释放表达欲。"""
+    """完整回复后再更新表达欲。仅在新想法真正入库时返回 True。"""
     if not plan or not memory or memory["mode"] != "自动" or profile is None:
-        return
+        return False
     with LOCK:
         try:
+            created = False
             state = load(root, book, memory, profile, now)
             state["previous"] = expression.released(plan.score, reply, now, plan.topic)
             if topic.state in ("结束", "封存") and not lifecycle.is_greeting(topic.text):
@@ -215,7 +222,10 @@ def finish(root, book, memory, profile, now, plan, topic, reply, note):
                 consume(state, plan.candidate)
             elif (plan.propose and topic.state == "活跃" and topic.kind != "玩笑"
                   and note and note.get("idea") and note["idea"] not in reply):
-                remember(state, note, plan.topic, topic.root, fingerprint(state["scope"], topic.root), now)
+                source = fingerprint(state["scope"], topic.root)
+                created = remember(state, note, plan.topic, topic.root, source, now)
             save(root, state)
+            return bool(created)
         except (OSError, ValueError, RecursionError) as error:
             diagnostics.record("thoughts", error)
+            return False

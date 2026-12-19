@@ -3,11 +3,13 @@ from character.identity import NAME
 from ui.dialogue import Dialogue, MessageEntry
 from PySide6.QtCore import Qt, QRectF, QSize, QTimer, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton,
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton,
                                QStackedLayout, QVBoxLayout, QWidget)
 
 from ui.chat_widgets import Bubble, button, icon, message_scroll
-from ui.info_pages import HistoryView, MemoryView, SessionsView, StatsView
+from ui.chat_menu import ChatMenu
+from ui.info_pages import (DecisionView, DetailsView, HistoryView, IntentionsView, MemoryView, NeedsView,
+                           SessionsView, StatsView)
 
 
 FLAGS = Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -70,6 +72,7 @@ class ChatPanel(QWidget):
     MAX_BUBBLES = 80
     submitted = Signal(str)
     profile_requested = Signal()
+    diagnostics_requested = Signal()
     settings_requested = Signal()
 
     def __init__(self, sprite, crop):
@@ -88,10 +91,17 @@ class ChatPanel(QWidget):
         self.pages.addWidget(self.chat_view)
         self.history_view = HistoryView(self)
         self.memory_view = MemoryView(self)
+        self.needs_view = NeedsView(self)
+        self.decisions_view = DecisionView(self)
+        self.intentions_view = IntentionsView(self)
         self.stats_view = StatsView(self)
         self.sessions_view = SessionsView(self)
         self.info_pages = {"history": self.history_view, "memory": self.memory_view,
-                           "stats": self.stats_view, "sessions": self.sessions_view}
+                           "needs": self.needs_view, "decisions": self.decisions_view,
+                           "intentions": self.intentions_view, "stats": self.stats_view,
+                           "sessions": self.sessions_view}
+        for name in DetailsView.TITLES:
+            self.info_pages[name] = DetailsView(self, name)
         for page in self.info_pages.values():
             self.pages.addWidget(page)
         layout = QVBoxLayout(self.chat_view)
@@ -113,8 +123,9 @@ class ChatPanel(QWidget):
         header.addSpacing(2)
         header.addLayout(names)
         header.addStretch()
-        more = button("more", "对话与记忆")
-        more.clicked.connect(lambda: self.menu.popup(more.mapToGlobal(more.rect().bottomLeft())))
+        self.more = button("more", "更多操作")
+        self.menu = ChatMenu(self)
+        self.more.clicked.connect(self.menu.popup)
         collapse = button("close", "收起聊天 (Esc)")
         collapse.clicked.connect(self.hide)
         self.finish = QPushButton("说完了")
@@ -125,7 +136,7 @@ class ChatPanel(QWidget):
                                   "QPushButton:disabled {color:#889cbb;}")
         self.finish.hide()
         header.addWidget(self.finish)
-        header.addWidget(more)
+        header.addWidget(self.more)
         header.addWidget(collapse)
         layout.addLayout(header)
 
@@ -137,22 +148,9 @@ class ChatPanel(QWidget):
         self.scroll.verticalScrollBar().rangeChanged.connect(self.show_latest)
         layout.addWidget(self.scroll, 1)
 
-        self.menu = QMenu(self)
-        self.menu.setStyleSheet(MENU_STYLE)
-        for action in ("新建对话", "对话列表", "查看聊天记录", "对话帮助", "",
-                       "查看记忆", "记忆帮助", "查看人格档案", "查看兴趣", "查看话题", "查看统计", "查看价格", "",
-                       "查看时间", "查看相处时间", "同步时间"):
-            if action:
-                self.menu.addAction(action, lambda cmd=action: self.send(cmd))
-            else:
-                self.menu.addSeparator()
-
-        self.menu.addSeparator()
-        self.menu.addAction("设置", self.settings_requested.emit)
-
         shortcuts = QHBoxLayout()
         shortcuts.setSpacing(7)
-        self.controls = [more]
+        self.controls = [self.more]
         for label, glyph, action in (("聊天记录", "history", "查看聊天记录"),
                                      ("长期记忆", "memory", "查看记忆"),
                                      ("用量统计", "stats", "查看统计")):
@@ -226,6 +224,8 @@ class ChatPanel(QWidget):
         self.busy = busy
         for item in self.controls:
             item.setEnabled(not self.dialogue.current and bool(self.dialogue.online_label))
+        if not self.more.isEnabled():
+            self.menu.hide()
         self.go.setEnabled(bool(self.dialogue.online_label))
         self.go.setAccessibleName("继续发送" if busy else "发送 (Enter)")
         color = "#4b719f" if busy else "#16766f"
@@ -268,6 +268,7 @@ class ChatPanel(QWidget):
             self.show_next_part()
 
     def hideEvent(self, event):
+        self.menu.hide()
         self.close_page()
         self.finish_reply()
         super().hideEvent(event)
@@ -336,7 +337,7 @@ class ChatPanel(QWidget):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape and self.reading_page():
-            self.close_page()
+            self.pages.currentWidget().go_back()
         elif event.key() == Qt.Key_Escape:
             self.hide()
         else:

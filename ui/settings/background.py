@@ -241,9 +241,16 @@ class BackgroundPage(QWidget):
 
     def save(self):
         if self.dirty:
+            # 重新选同一张图、滑条调回原值也会触发预览，保存时比较最终效果。
+            def appearance(picture):
+                return (picture.transparency, picture.blur, picture.image) if picture else None
+
+            changed = appearance(self.saved) != appearance(self.draft)
             storage.save_json(self.path, self.draft.to_dict() if self.draft else {})
             self.saved = copy(self.draft)
             self.dirty = False
+            if changed:
+                return "background"
 
     def cancel(self):
         self.set_picture(self.saved)

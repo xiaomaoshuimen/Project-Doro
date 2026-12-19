@@ -1,5 +1,6 @@
 """桌宠的接话规则。只看文字和传入的状态，不访问网络、聊天记录或计时器。"""
 import re
+from dataclasses import dataclass
 
 from character.identity import NAME
 from character.personality import PROFILE_COMMANDS
@@ -8,13 +9,54 @@ from memory.long_term import MODES, command_match
 from time_system.time_chat import time_query
 
 
+@dataclass(frozen=True)
+class BubbleReply:
+    """只在对方接话的这一轮提供背景，绝不伪造一条用户发言。"""
+    spoken: str
+    idea: str = ""
+    reason: str = ""
+    pos: int | None = None
+
+    def context(self):
+        text = self.spoken
+        if self.idea:
+            text += "\n（刚才只说了上面的引子，还没说出口的想法是：" + self.idea + "）"
+        if self.reason:
+            text += "\n（这句话当时是因为" + self.reason + "。）"
+        return text
+
+
+# 查询指令和长期记忆页的帮助按钮共用同一份说明。
+MEMORY_HELP = {
+    "summary": "各段对话共享记忆，搜索只在本机进行。",
+    "items": [
+        {"title": "记住一句话",
+         "text": "输入「记住 我喜欢看海」，或聊完后输入「记住这件事」。用「查看记忆」核对。"},
+        {"title": "搜索和修改",
+         "text": "先搜索关键词，再输入「修改记忆 看海 改成 我更喜欢爬山」。匹配多条时请用完整原话。"},
+        {"title": "删除和清空",
+         "text": "输入「忘记 看海」删除一条。也可在「设置 → 长期记忆」中修改、删除或清空。删除需要再次确认。"},
+        {"title": "切换模式",
+         "text": "「开启自动记忆」可自动记录。「关闭自动记忆」后改为手动。两种模式都可能将相关记忆发给模型。"
+                 "「暂停记忆」会停止提取和引用。"},
+        {"title": "聊天记录",
+         "text": "修改、忘记或暂停记忆后，模型从新的一段对话开始。旧聊天记录仍保留在本机。"},
+    ],
+}
+
+DETAIL_PAGES = {
+    "查看兴趣": "interests", "查看话题": "topics", "查看价格": "prices",
+    "情绪详情": "mood", "对话帮助": "chat_help", "记忆帮助": "memory_help",
+}
+
+
 # 需要单独交给本地指令处理器。输入缺了参数也不能拼进上一条聊天。
 COMMANDS = {
-    *PROFILE_COMMANDS, *MODES, "记忆帮助", "再见", "重新连接", "显示用量", "隐藏用量",
-    "运行诊断", "查看诊断", "查看设置", "查看价格", "更新价格", "查看统计", "查看费用",
-    "查看心情", "查看情绪", "情绪详情", "查看兴趣", "查看话题", "查看话题状态", "清空兴趣和话题",
-    "查看表达欲", "查看想法", "清空想法", "查看自主思考",
-    "对话帮助", "聊天记录帮助", "会话帮助", "查看聊天记录", "我刚才说了什么",
+    *PROFILE_COMMANDS, *MODES, *DETAIL_PAGES, "再见", "重新连接", "显示用量", "隐藏用量",
+    "运行诊断", "查看诊断", "查看设置", "更新价格", "查看统计", "查看费用",
+    "查看心情", "查看情绪", "查看话题状态", "清空兴趣和话题",
+    "查看表达欲", "查看想法", "清空想法", "查看自主思考", "查看需求", "查看决策", "查看意愿",
+    "聊天记录帮助", "会话帮助", "查看聊天记录", "我刚才说了什么",
     *SESSION_QUERIES, "删除上一轮",
 }
 PREFIXES = (
@@ -106,8 +148,14 @@ def playback(text: str, energy: float = 0, importance: float = 50) -> str:
 
 def page_query(text: str):
     """返回只读页面名和检索词。界面和聊天线程共用一处判断。"""
+    if text in DETAIL_PAGES:
+        return DETAIL_PAGES[text], ""
     if text == "查看聊天记录":
         return "history", ""
+    if text == "查看需求":
+        return "needs", ""
+    if text in ("查看决策", "查看意愿"):
+        return ("decisions" if text == "查看决策" else "intentions"), ""
     if text in SESSION_QUERIES:
         return "sessions", ""
     if text in ("查看统计", "查看费用"):

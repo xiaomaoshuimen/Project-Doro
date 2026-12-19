@@ -76,8 +76,8 @@ def _advance_day(item, day):
     item["dislike"] *= 0.99
 
 
-def update(state, names, now, positive=0, negative=0):
-    """只传入 Doro 本轮的直接反应。用户提得多只增加熟悉感，不代表她喜欢。"""
+def update(state, names, now, positive=0, negative=0, *, shared=None):
+    """共同兴趣只轻微放大 Doro 自己已有的正面反应，沿用每天的上限。"""
     if not _number(positive, 1) or not _number(negative, 1):
         return
     day = now.date().toordinal()
@@ -100,10 +100,14 @@ def update(state, names, now, positive=0, negative=0):
         loss = max(0, negative - item["negative"])
         item["positive"] = max(item["positive"], positive)
         item["negative"] = max(item["negative"], negative)
-        item["liking"] += 0.05 * gain * (100 - item["liking"])
+        # 只看本轮还有多少新增的好感。心情矛盾时不加成，不把对方的偏好写入档案。
+        support = shared.get(name) if shared and not item["negative"] and item["dislike"] < 6 else None
+        liking_rate = 0.055 if support == "喜欢" else 0.05
+        curiosity_rate = 0.084 if support == "可能感兴趣" else 0.08
+        item["liking"] += liking_rate * gain * (100 - item["liking"])
         item["dislike"] += 0.05 * loss * (100 - item["dislike"])
         novelty = 1 - item["familiarity"] / 100
-        item["curiosity"] += 0.08 * gain * novelty * (100 - item["curiosity"])
+        item["curiosity"] += curiosity_rate * gain * novelty * (100 - item["curiosity"])
 
 
 def _established(name, item):
@@ -130,6 +134,18 @@ def _attitude(item):
     return "有些好奇" if item["curiosity"] > 50 else "兴致一般"
 
 
+def favorite(state, name):
+    """只推荐自己确实喜欢的方向，不能靠上级兴趣或尚未站稳的新兴趣。"""
+    item = state.get(name)
+    return bool(item and _established(name, item) and _attitude(item) == "很喜欢"
+                and affinity(state, name) >= 70)
+
+
+def visible_rows(state):
+    """桌宠和终端都只列出已经形成的兴趣。"""
+    return [(key, _attitude(item)) for key, item in state.items() if _established(key, item)]
+
+
 def describe(state, name=""):
     if name:
         if name not in state:
@@ -138,8 +154,7 @@ def describe(state, name=""):
         status = _attitude(item) if _established(name, item) else "还在接触中"
         return (f"{name} · {status}\n喜欢 {item['liking']:.1f}　抵触 {item['dislike']:.1f}\n"
                 f"好奇 {item['curiosity']:.1f}　熟悉 {item['familiarity']:.1f}")
-    lines = [f"{key} · {_attitude(item)}" for key, item in state.items()
-             if _established(key, item)]
+    lines = [f"{key} · {attitude}" for key, attitude in visible_rows(state)]
     return "\n".join(lines) + "\n输入「兴趣详情 音乐」查看详情。"
 
 
