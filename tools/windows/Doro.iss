@@ -5,9 +5,9 @@
 [Setup]
 AppId={{EE7B034F-D76B-41D4-8C92-0252DFD2E110}
 AppName=Doro 体验版
-AppVersion=0.9.0
-AppVerName=Doro 体验版 0.9.0
-VersionInfoVersion=0.9.0.0
+AppVersion=0.9.1
+AppVerName=Doro 体验版 0.9.1
+VersionInfoVersion=0.9.1.0
 VersionInfoDescription=Doro 桌面伙伴安装程序
 VersionInfoProductName=Doro 体验版
 DefaultDirName={localappdata}\Programs\DoroPreview

@@ -1,0 +1,26 @@
+{
+    "version": 1,
+    "name": "Doro",
+    "looks": [
+        {
+            "id": "doro",
+            "name": "摇摆",
+            "file": "swing.webp",
+            "crop": [0.108, 0.098, 0.675]
+        },
+        {
+            "id": "doro_still",
+            "name": "歪头",
+            "file": "doro-standing.png",
+            "crop": [0.108, 0.098, 0.675]
+        },
+        {
+            "id": "doro_four",
+            "name": "四脚",
+            "file": "doro.png",
+            "crop": [0.045, 0.09, 0.64],
+            "scale": 0.76,
+            "icon": "doro-four.ico"
+        }
+    ]
+}

@@ -1,7 +1,7 @@
-﻿# 私人体验版仅带上这五个已选文件，不打包 data 目录或历史素材。
+﻿# 安装包只收录五个运行文件，省略 GIF 预览和个人数据。
 param([Parameter(Mandatory=$true)][string]$Project)
 $ErrorActionPreference='Stop'
-$source = Join-Path $Project 'data\characters\doro'
+$source = Join-Path $Project 'assets\characters\doro'
 $target = Join-Path $PWD 'source\assets\characters\doro'
 if (Test-Path -LiteralPath $target) { throw '请使用新的构建目录，避免混入其他形象文件。' }
 New-Item -ItemType Directory -Path $target -Force | Out-Null
