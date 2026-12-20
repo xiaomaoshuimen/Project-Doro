@@ -113,15 +113,17 @@ class HintBubble(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.hide()
         self.text = ""
+        self.action = None
         self.animation = QVariantAnimation(self)
         self.animation.setDuration(5200)
         self.animation.setKeyValues([(0, 0.), (.035, 1.), (.95, 1.), (1, 0.)])
         self.animation.valueChanged.connect(lambda _: self.update())
         self.animation.finished.connect(lambda: self.show_text(""))
 
-    def show_text(self, text):
+    def show_text(self, text, action=None):
         self.animation.stop()
         self.text = text
+        self.action = action
         if not text:
             self.hide()
             return

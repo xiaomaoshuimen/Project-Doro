@@ -1,9 +1,12 @@
 """处理聊天窗口和终端共用的指令。指令不进入模型对话或聊天记录。"""
+from pathlib import Path
+
 from services import config, diagnostics, pricing, storage
 from services.billing import show_stats, stats_snapshot
+from memory.calendar_index import snapshot as calendar_snapshot
 from memory.chat_commands import handle_chat_command, label, session_rows
 from memory import lifecycle, topics
-from memory.conversations import current, get_last_message, messages, recent_turns
+from memory.conversations import current, get_last_message, load_book, messages, recent_turns
 from character import emotions, growth, interests, needs, thoughts, reflection
 from character.identity import NAME
 from core.interaction import channel, say
@@ -158,7 +161,25 @@ def price_snapshot(root):
     return dict(summary=f"{model} · {period}时段（北京时间）\n每百万 Token 的参考价格", items=items)
 
 
-def show_page(query, book, root):
+def calendar_data(book, history_file):
+    """相处日历优先只读实际聊天文件；没有可用路径时才回退内存快照。"""
+    if history_file is None:
+        return calendar_snapshot(book) if book is not None else None
+    path = Path(history_file)
+    try:
+        if not path.is_file():
+            has_chat = isinstance(book, dict) and any(
+                isinstance(session, dict) and session.get("turns")
+                for session in book.get("sessions", []))
+            if book is None or has_chat:
+                return None
+            return calendar_snapshot(None, history_file=path)
+        return calendar_snapshot(load_book(path), history_file=path)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def show_page(query, book, root, history_file=None):
     """读取一次本地快照。桌宠用结构化数据绘制页面，终端继续用文字指令。"""
     name, keyword = query
     if name == "memory":
@@ -180,6 +201,8 @@ def show_page(query, book, root):
             items=[dict(title=key, text=f"{state[key]:.0f} / 100") for key in emotions.BASELINE])
     elif name in ("chat_help", "memory_help"):
         data = CHAT_HELP if name == "chat_help" else MEMORY_HELP
+    elif name == "calendar":
+        data = calendar_data(book, history_file)
     elif book is None:
         data = None
     elif name == "history":
@@ -193,7 +216,17 @@ def handle_local_command(message, book, session, root, history_file):
     """已处理的指令返回 True，让主循环继续等下一条消息。"""
     query = page_query(message)
     if query and hasattr(channel, "page"):
-        show_page(query, book, root)
+        show_page(query, book, root, history_file)
+        return True
+    if query and query[0] == "calendar":
+        data = calendar_data(book, history_file)
+        if data is None:
+            say(f"{NAME}：暂时无法读取聊天记录。")
+        else:
+            total = sum(len(rows) for rows in data["days"].values()) + len(data["unknown"])
+            say(f"{NAME}：相处日历共 {len(data['days'])} 天有聊天记录"
+                + (f"，另有 {len(data['unknown'])} 轮日期未知" if data["unknown"] else "")
+                + f"，共 {total} 轮。请在桌宠聊天窗的「··· → 查看 → 相处日历」中查看。")
         return True
     if query and query[0] in ("decisions", "intentions"):
         data = decisions.snapshot(root, beijing_now(), query[0])

@@ -57,6 +57,7 @@ COMMANDS = {
     "查看心情", "查看情绪", "查看话题状态", "清空兴趣和话题",
     "查看表达欲", "查看想法", "清空想法", "查看自主思考", "查看需求", "查看决策", "查看意愿",
     "聊天记录帮助", "会话帮助", "查看聊天记录", "我刚才说了什么",
+    "查看相处日历", "相处日历",
     *SESSION_QUERIES, "删除上一轮",
 }
 PREFIXES = (
@@ -160,6 +161,8 @@ def page_query(text: str):
         return "sessions", ""
     if text in ("查看统计", "查看费用"):
         return "stats", ""
+    if text in ("查看相处日历", "相处日历"):
+        return "calendar", ""
     match = command_match(text)
     if match and match[1] == "查看记忆":
         return "memory", match[2]

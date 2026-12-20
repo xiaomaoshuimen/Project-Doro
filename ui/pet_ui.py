@@ -2,11 +2,12 @@
 from character.identity import NAME
 from ui.dialogue import Dialogue, MessageEntry
 from PySide6.QtCore import Qt, QRectF, QSize, QTimer, Signal
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+from PySide6.QtGui import QAction, QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton,
                                QStackedLayout, QVBoxLayout, QWidget)
 
-from ui.chat_widgets import Bubble, button, icon, message_scroll
+from ui.calendar_view import CalendarView
+from ui.chat_widgets import Bubble, MessageEditor, button, icon, message_scroll
 from ui.chat_menu import ChatMenu
 from ui.info_pages import (DecisionView, DetailsView, HistoryView, IntentionsView, MemoryView, NeedsView,
                            SessionsView, StatsView)
@@ -83,6 +84,9 @@ class ChatPanel(QWidget):
         self.background = None
         self.busy = True
         self.pending_parts = []
+        self.editor = None
+        self.editing_bubble = None
+        self.bubble_popup = None
         self.reply_timer = QTimer(self)
         self.reply_timer.setSingleShot(True)
         self.reply_timer.timeout.connect(self.show_next_part)
@@ -96,10 +100,11 @@ class ChatPanel(QWidget):
         self.intentions_view = IntentionsView(self)
         self.stats_view = StatsView(self)
         self.sessions_view = SessionsView(self)
+        self.calendar_view = CalendarView(self)
         self.info_pages = {"history": self.history_view, "memory": self.memory_view,
                            "needs": self.needs_view, "decisions": self.decisions_view,
                            "intentions": self.intentions_view, "stats": self.stats_view,
-                           "sessions": self.sessions_view}
+                           "sessions": self.sessions_view, "calendar": self.calendar_view}
         for name in DetailsView.TITLES:
             self.info_pages[name] = DetailsView(self, name)
         for page in self.info_pages.values():
@@ -269,6 +274,8 @@ class ChatPanel(QWidget):
 
     def hideEvent(self, event):
         self.menu.hide()
+        if self.bubble_popup is not None:
+            self.bubble_popup.close()
         self.close_page()
         self.finish_reply()
         super().hideEvent(event)
@@ -282,11 +289,138 @@ class ChatPanel(QWidget):
 
     def add_bubble(self, text, mine=False, *, scroll=True):
         bubble = Bubble(text, mine, self.width() - 86)
+        if mine:
+            bubble.menu_provider = self.bubble_menu
         self.bubbles.addWidget(bubble, 0, Qt.AlignRight if mine else Qt.AlignLeft)
-        while self.bubbles.count() > self.MAX_BUBBLES:
-            self.bubbles.takeAt(0).widget().deleteLater()
+        self.trim_bubbles(keep=bubble)
         if scroll:
             QTimer.singleShot(0, self.show_latest)
+        return bubble
+
+    def trim_bubbles(self, keep=None):
+        """只裁掉已完成的旧气泡；待发和正在编辑的控件临时超限也保留。"""
+        protected = {keep} if keep is not None else set()
+        if self.editor is not None:
+            protected.add(self.editor)
+        if self.editing_bubble is not None:
+            protected.add(self.editing_bubble)
+        dialogue = getattr(self, "dialogue", None)
+        if dialogue is not None:
+            protected.update(item.bubble for item in dialogue.messages if item.bubble is not None)
+        index = 0
+        while self.bubbles.count() > self.MAX_BUBBLES and index < self.bubbles.count():
+            widget = self.bubbles.itemAt(index).widget()
+            if widget is None or widget in protected:
+                index += 1
+                continue
+            old = self.bubbles.takeAt(index).widget()
+            old.hide()
+            old.deleteLater()
+
+    def bubble_menu(self, bubble, pos):
+        item = self.dialogue.pending_for(bubble)
+        if item is None:
+            return None
+        self.dialogue.menu_opened()
+        menu = bubble.createStandardContextMenu()
+        menu.setStyleSheet(MENU_STYLE)
+        busy = self.editor is not None
+        edit_action = QAction("修改", menu)
+        edit_action.setEnabled(not busy)
+        edit_action.triggered.connect(lambda checked=False: self.begin_edit(bubble))
+        withdraw_action = QAction("撤回", menu)
+        withdraw_action.setEnabled(not busy)
+        withdraw_action.triggered.connect(lambda checked=False: self.withdraw(bubble))
+        first = menu.actions()[0] if menu.actions() else None
+        if first is not None:
+            menu.insertAction(first, edit_action)
+            menu.insertAction(first, withdraw_action)
+            menu.insertSeparator(first)
+        else:
+            menu.addAction(edit_action)
+            menu.addAction(withdraw_action)
+        self.bubble_popup = menu
+
+        def closed():
+            if self.bubble_popup is menu:
+                self.bubble_popup = None
+            self.dialogue.menu_closed()
+            menu.deleteLater()
+
+        menu.aboutToHide.connect(closed)
+        return menu
+
+    def begin_edit(self, bubble):
+        if self.editor is not None:
+            return False
+        text = self.dialogue.begin_edit(bubble)
+        if text is None:
+            return False
+        index = self.bubbles.indexOf(bubble)
+        if index < 0:
+            self.dialogue.cancel_edit()
+            return False
+        editor = MessageEditor(text, self.width() - 86)
+        editor.save_requested.connect(self.save_edit)
+        editor.cancel_requested.connect(self.cancel_edit)
+        self.editor = editor
+        self.editing_bubble = bubble
+        self.bubbles.removeWidget(bubble)
+        bubble.hide()
+        self.bubbles.insertWidget(index, editor, 0, Qt.AlignRight)
+        editor.show()
+        editor.focus_input()
+        return True
+
+    def save_edit(self, text):
+        if self.editor is None:
+            return False
+        ok, error = self.dialogue.finish_edit(text)
+        if not ok:
+            self.editor.show_error(error)
+            self.editor.focus_input()
+            return False
+        self.close_editor()
+        return True
+
+    def cancel_edit(self):
+        if self.editor is None:
+            return False
+        self.dialogue.cancel_edit()
+        self.close_editor()
+        return True
+
+    def close_editor(self):
+        editor, bubble = self.editor, self.editing_bubble
+        self.editor = None
+        self.editing_bubble = None
+        if editor is None:
+            return
+        index = self.bubbles.indexOf(editor)
+        self.bubbles.removeWidget(editor)
+        editor.hide()
+        editor.deleteLater()
+        if index < 0:
+            index = self.bubbles.count()
+        if bubble is not None:
+            self.bubbles.insertWidget(index, bubble, 0, Qt.AlignRight)
+            bubble.show()
+        QTimer.singleShot(0, self.show_latest)
+
+    def withdraw(self, bubble):
+        if self.editor is not None:
+            return False
+        if not self.dialogue.withdraw(bubble):
+            return False
+        index = self.bubbles.indexOf(bubble)
+        if index >= 0:
+            old = self.bubbles.takeAt(index).widget()
+            if old is not None:
+                old.hide()
+                old.deleteLater()
+        self.trim_bubbles()
+        QTimer.singleShot(0, self.show_latest)
+        return True
 
     def show_latest(self):
         if self.bubbles.count():
@@ -297,6 +431,19 @@ class ChatPanel(QWidget):
     def clear_messages(self):
         self.close_page()
         self.dialogue.end_playback()
+        if self.bubble_popup is not None:
+            self.bubble_popup.close()
+        if self.editor is not None:
+            editor, bubble = self.editor, self.editing_bubble
+            self.editor = None
+            self.editing_bubble = None
+            self.dialogue.editing = None
+            self.bubbles.removeWidget(editor)
+            editor.hide()
+            editor.deleteLater()
+            if bubble is not None:
+                bubble.hide()
+                bubble.deleteLater()
         while self.bubbles.count():
             old = self.bubbles.takeAt(0).widget()
             old.hide()

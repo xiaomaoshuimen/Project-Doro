@@ -13,7 +13,7 @@ def set_profile(folder):
     storage.DATA_DIR = folder / "data"
 
 
-def smoke_test():
+def smoke_test(expected_version=None):
     """离线自检。仅在临时目录运行，不读取已有设置或启动后台任务。"""
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     with TemporaryDirectory(prefix="Doro-check-") as temp:
@@ -21,9 +21,12 @@ def smoke_test():
         from PySide6.QtGui import QImageReader, QMovie
         from PySide6.QtWidgets import QApplication
         from core import chat, model
-        from services import pricing
+        from services import pricing, updates
         from ui.desktop import Pet, ChatWorker, SETTINGS
 
+        version = updates.current_version()
+        if not updates.load_config() or (expected_version and version != expected_version):
+            return 21
         if (SETTINGS.parent != storage.DATA_DIR or chat.HISTORY_FILE.parent != storage.DATA_DIR
                 or model.ROOT != storage.ROOT or not pricing.PRICE_FILE.is_file()):
             return 11
@@ -65,9 +68,9 @@ def smoke_test():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--smoke-test"]:
+    if sys.argv[1:2] == ["--smoke-test"]:
         try:
-            result = smoke_test()
+            result = smoke_test(sys.argv[2] if len(sys.argv) > 2 else None)
         except Exception as error:
             # 只向显式要求自检的调用方报告错误类型，避免把个人数据写进日志。
             if sys.stderr:
@@ -76,5 +79,8 @@ if __name__ == "__main__":
             result = 20
         raise SystemExit(result)
     set_profile(Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "DoroPreview")
+    if sys.argv[1:2] == ["--finish-update"]:
+        from services import update_install
+        raise SystemExit(update_install.finish(*sys.argv[2:]) if len(sys.argv) == 4 else 2)
     from ui.desktop import main
     raise SystemExit(main())

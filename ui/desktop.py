@@ -29,6 +29,7 @@ from ui.settings.window import SettingsDialog
 from services import config, diagnostics, onboarding
 from ui.pet_ui import ChatPanel, FLAGS, MENU_STYLE
 from ui.pet_worker import ChatWorker
+from ui.update_ui import UpdateController
 from services.storage import DataSessionError, ASSETS, DATA_DIR, PET_SETTINGS, ROOT, data_session, save_json
 
 
@@ -169,6 +170,7 @@ class Pet(QWidget):
         self.feedback = OperationReplies(self)
         self.awareness = DesktopAwareness(self, initial["awareness"]["enabled"])
         self.bubbles = BubbleFlow(self)
+        self.updater = UpdateController(self)
         self.worker.ready.connect(self.ready)
         self.worker.connection_changed.connect(self.connection_changed)
         self.worker.playing.connect(self.play)
@@ -362,6 +364,8 @@ class Pet(QWidget):
         panel.move(clamp(QPoint(x, y), panel.size(), area))
 
     def show_panel(self):
+        if self.updater.installing:
+            return
         self.unread = False
         self.notify("")
         self.show()
@@ -389,15 +393,16 @@ class Pet(QWidget):
     def hint(self):
         return self.hint_bubble.text
 
-    def notify(self, text):
+    def notify(self, text, action=None):
         self.bubbles.visible = None
-        self.hint_bubble.show_text(text)
+        self.hint_bubble.show_text(text, action)
 
     def react(self, event):
         self.feedback.react(event)
 
     def ready(self, opening, connected):
         self.connected = connected
+        self.updater.start()
         self.schedule_thinking()
         if self.proactive and connected:
             self.greeting_timer.start()
@@ -617,7 +622,7 @@ class Pet(QWidget):
                 self.arrival.stop()
             self.pressed_hint = None
             if self.hint_bubble.hit(event.position()):
-                self.pressed_hint = (self.hint, self.bubbles.visible)
+                self.pressed_hint = (self.hint, self.bubbles.visible, self.hint_bubble.action)
             self.drag_origin = event.globalPosition().toPoint()
             self.original_pos = self.pos()
             self.dragged = False
@@ -640,6 +645,11 @@ class Pet(QWidget):
                 self.save_settings()
             elif hint:
                 same = self.hint_bubble.hit(event.position()) and self.hint == hint[0] and self.bubbles.visible is hint[1]
+                if hint[2] is not None:
+                    if same and hint[2] is self.hint_bubble.action:
+                        self.notify("")
+                        hint[2]()
+                    return
                 self.show_panel()
                 if same:
                     self.bubbles.click(hint[1])
@@ -777,6 +787,7 @@ class Pet(QWidget):
         if self.looks[self.look].animated:
             menu.addAction("暂停动画" if self.motion else "恢复动画", self.toggle_motion)
         menu.addAction("设置", self.open_settings)
+        menu.addAction("检查更新", self.updater.open)
         menu.addSeparator()
         proactive = menu.addAction("主动聊天")
         proactive.setCheckable(True)
@@ -822,6 +833,8 @@ class Pet(QWidget):
         self.tray.show()
 
     def tray_clicked(self, reason):
+        if self.updater.installing:
+            return
         if reason == QSystemTrayIcon.Trigger:
             self.restore()
         elif reason == QSystemTrayIcon.DoubleClick:
@@ -833,9 +846,13 @@ class Pet(QWidget):
             menu.deleteLater()
 
     def closeEvent(self, event):
+        if self.updater.installing:
+            event.ignore()
+            return
         QApplication.quit()
 
     def shutdown(self):
+        self.updater.stop()
         if self.intro is not None:
             self.intro.reject()
         self.bubbles.clear()

@@ -1,8 +1,9 @@
 """桌宠聊天和各个查看页共用的小控件。"""
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, QEvent, Signal
 from PySide6.QtGui import QIcon, QPainter, QPixmap, QTextOption
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QFrame, QPushButton, QScrollArea, QTextEdit, QWidget
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                               QScrollArea, QTextEdit, QVBoxLayout, QWidget)
 
 
 SHAPES = {
@@ -71,17 +72,102 @@ class Bubble(QTextEdit):
         self.setStyleSheet(f"QTextEdit {{background:{bg}; color:{fg}; border-radius:14px; "
                            "font-size:14px; padding:9px 13px;}}")
         self.document().setDocumentMargin(0)
+        self.limit = limit
+        self.menu_provider = None
+        self.update_text(text)
+
+    def update_text(self, text):
         self.setPlainText(text)
         self.ensurePolished()
         doc = self.document()
-        doc.setTextWidth(limit - 28)
-        width = min(limit, max(50, int(doc.idealWidth()) + 29))
+        doc.setTextWidth(self.limit - 28)
+        width = min(self.limit, max(50, int(doc.idealWidth()) + 29))
         self.setFixedWidth(width)
         doc.setTextWidth(width - 27)
         self.setFixedHeight(int(doc.size().height()) + 21)
+        self.updateGeometry()
+
+    def contextMenuEvent(self, event):
+        if self.menu_provider is not None:
+            menu = self.menu_provider(self, event.globalPos())
+            if menu is not None:
+                menu.popup(event.globalPos())
+                event.accept()
+                return
+        super().contextMenuEvent(event)
 
     def wheelEvent(self, event):
         event.ignore()
+
+
+class MessageEditor(QFrame):
+    """在原气泡位置修改一条尚未提交的消息。"""
+    save_requested = Signal(str)
+    cancel_requested = Signal()
+
+    def __init__(self, text, limit):
+        super().__init__()
+        self.setObjectName("messageEditor")
+        self.setStyleSheet("""
+            QFrame#messageEditor {background:white; border:1px solid #8fb8ef; border-radius:14px;}
+            QLineEdit {border:0; background:transparent; color:#193353; font-size:14px; padding:0px;}
+            QPushButton#editorSave {background:#3474ea; color:white; border:0; border-radius:10px;
+                                    padding:3px 12px; font-size:12px;}
+            QPushButton#editorSave:hover {background:#205fd6;}
+            QPushButton#editorCancel {background:#e4efff; color:#2664cb; border:0; border-radius:10px;
+                                      padding:3px 12px; font-size:12px;}
+            QPushButton#editorCancel:hover {background:#d4e5ff;}
+            QLabel#editorError {color:#b62d47; font-size:11px;}
+        """)
+        self.setFixedWidth(min(limit, 300))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(13, 8, 9, 8)
+        outer.setSpacing(5)
+        self.input = QLineEdit(text)
+        self.input.setPlaceholderText("修改待发消息")
+        self.input.setAccessibleName("修改待发消息")
+        self.input.returnPressed.connect(self._save)
+        self.input.installEventFilter(self)
+        outer.addWidget(self.input)
+        self.error = QLabel()
+        self.error.setObjectName("editorError")
+        self.error.hide()
+        outer.addWidget(self.error)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addStretch()
+        self.cancel_button = QPushButton("取消")
+        self.cancel_button.setObjectName("editorCancel")
+        self.cancel_button.setCursor(Qt.PointingHandCursor)
+        self.cancel_button.setAccessibleName("取消修改")
+        self.cancel_button.clicked.connect(lambda checked=False: self.cancel_requested.emit())
+        row.addWidget(self.cancel_button)
+        self.save_button = QPushButton("保存")
+        self.save_button.setObjectName("editorSave")
+        self.save_button.setCursor(Qt.PointingHandCursor)
+        self.save_button.setAccessibleName("保存修改")
+        self.save_button.clicked.connect(lambda checked=False: self._save())
+        row.addWidget(self.save_button)
+        outer.addLayout(row)
+        self.setFocusProxy(self.input)
+
+    def _save(self):
+        self.save_requested.emit(self.input.text())
+
+    def eventFilter(self, obj, event):
+        if obj is self.input and event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+            self.cancel_requested.emit()
+            return True
+        return super().eventFilter(obj, event)
+
+    def focus_input(self):
+        self.input.setFocus()
+        self.input.selectAll()
+
+    def show_error(self, message):
+        self.error.setText(message)
+        self.error.show()
+        self.layout().activate()
 
 
 def message_scroll():
@@ -94,7 +180,7 @@ def message_scroll():
         QScrollBar:vertical {background:transparent; width:5px;}
         QScrollBar::handle:vertical {background:#cadbf0; min-height:24px; border-radius:2px;}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0px;}
-        QScrollBar::add-page, QScrollBar::sub-page {background:transparent;}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {background:transparent;}
     """)
     area = QWidget()
     area.setObjectName("messages")

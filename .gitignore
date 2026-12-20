@@ -42,3 +42,10 @@ greeting_stats.json
 # 个人数据和历史设计资料留在本机
 /data/
 /docs/archive/
+
+# 更新发布私钥及本地构建产物
+*.dpapi
+*.pfx
+*.pem
+/Doro-Setup.exe
+/update.json

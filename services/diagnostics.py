@@ -25,6 +25,7 @@ EVENTS = {
     "reply": ("DEBUG", "已收到模型回复"),
     "probe": ("DEBUG", "正在检查网络连接"),
     "clock": ("WARNING", "联网校时失败，沿用可用时间"),
+    "upgrade": ("WARNING", "更新源暂时不可用或未通过校验"),
     "prices": ("WARNING", "价格更新失败，保留原价格"),
     "config": ("WARNING", "部分配置异常，使用安全设置"),
     "config_save": ("ERROR", "无法保存设置"),

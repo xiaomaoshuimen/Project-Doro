@@ -1,11 +1,15 @@
 """聊天窗口内的信息页面。对话切换和删除交给聊天线程处理。"""
 from decimal import Decimal
+from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, QSignalBlocker, Signal
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QProgressBar,
-                               QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import Qt, QSize, QSignalBlocker, QTimer, Signal
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
+                               QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from core.turns import MEMORY_HELP
+from memory import long_term
+from services import storage
 from ui.chat_widgets import Bubble, button, icon, message_scroll
 
 
@@ -87,11 +91,104 @@ class InfoPage(QWidget):
         self.scroll.verticalScrollBar().setValue(0)
 
 
+HISTORY_MENU_STYLE = """
+QMenu {background:white; color:#20385c; border:1px solid #d5e2f3; padding:6px; font-size:14px;}
+QMenu::item {padding:7px 24px 7px 14px; border-radius:6px;}
+QMenu::item:selected {background:#eaf3ff; color:#1b5cbb;}
+QMenu::item:disabled {color:#9aabc2;}
+QMenu::separator {height:1px; margin:5px 7px; background:#e7edf6;}
+"""
+
+
+class RememberDialog(QDialog):
+    """确认并编辑从聊天记录中选中的一句话，保存失败时保留编辑内容。"""
+    def __init__(self, parent, text, save):
+        super().__init__(parent)
+        self.save = save
+        self.setWindowTitle("让 Doro 记住")
+        self.setAccessibleName("让 Doro 记住")
+        self.setModal(False)
+        self.setStyleSheet("""
+            QDialog {background:#f6faff;}
+            QPlainTextEdit {background:white; color:#193353; border:1px solid #b9d4f9;
+                            border-radius:10px; padding:4px 6px; font-size:14px;}
+            QPlainTextEdit:focus {border-color:#81aaf0;}
+            QLabel#rememberCounter {color:#59769e; font-size:11px;}
+            QLabel#rememberError {color:#b62d47; font-size:11px;}
+            QPushButton#rememberSave {background:#3474ea; color:white; border:0; border-radius:10px;
+                                      padding:4px 14px; font-size:12px;}
+            QPushButton#rememberSave:hover {background:#205fd6;}
+            QPushButton#rememberCancel {background:#e4efff; color:#2664cb; border:0; border-radius:10px;
+                                        padding:4px 14px; font-size:12px;}
+            QPushButton#rememberCancel:hover {background:#d4e5ff;}
+        """)
+        self.setFixedWidth(320)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(7)
+        self.input = QPlainTextEdit()
+        self.input.setPlainText(text)
+        self.input.setAccessibleName("要记住的话")
+        self.input.setPlaceholderText("写下希望 Doro 长期记住的话")
+        self.input.setTabChangesFocus(True)
+        self.input.setFixedHeight(84)
+        layout.addWidget(self.input)
+        self.error = QLabel()
+        self.error.setObjectName("rememberError")
+        self.error.setWordWrap(True)
+        self.error.hide()
+        layout.addWidget(self.error)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.counter = QLabel()
+        self.counter.setObjectName("rememberCounter")
+        row.addWidget(self.counter)
+        row.addStretch()
+        self.cancel_button = QPushButton("取消")
+        self.cancel_button.setObjectName("rememberCancel")
+        self.cancel_button.setCursor(Qt.PointingHandCursor)
+        self.cancel_button.setAccessibleName("取消保存记忆")
+        self.cancel_button.clicked.connect(self.reject)
+        row.addWidget(self.cancel_button)
+        self.save_button = QPushButton("保存")
+        self.save_button.setObjectName("rememberSave")
+        self.save_button.setCursor(Qt.PointingHandCursor)
+        self.save_button.setAccessibleName("保存记忆")
+        self.save_button.clicked.connect(self.confirm)
+        row.addWidget(self.save_button)
+        layout.addLayout(row)
+        self.input.textChanged.connect(self.changed)
+        self.changed()
+        self.input.setFocus()
+
+    def changed(self):
+        length = len(self.input.toPlainText().strip())
+        self.counter.setText(f"{length} / 180")
+        self.counter.setStyleSheet("color:#a83d42;" if length > 180 else "")
+        if self.error.isVisible():
+            self.error.hide()
+
+    def confirm(self):
+        ok, problem = self.save(self.input.toPlainText())
+        if ok:
+            self.accept()
+            return True
+        self.error.setText(problem)
+        self.error.show()
+        self.layout().activate()
+        self.adjustSize()
+        self.input.setFocus()
+        return False
+
+
 class HistoryView(InfoPage):
     """当前对话从最新的消息开始，向前翻时才创建更早的气泡。"""
-    def __init__(self, panel):
+    def __init__(self, panel, memory_path=None):
         super().__init__(panel, "聊天记录", "history")
         self.records = []
+        self._memory_path = Path(memory_path) if memory_path is not None else None
+        self.remember_dialog = None
+        self.history_menu = None
         self.distance_from_end = 0
         self.scroll.verticalScrollBar().rangeChanged.connect(self.position_records)
         self.rows.setSpacing(12)
@@ -104,11 +201,38 @@ class HistoryView(InfoPage):
                                     "padding:8px 22px; font-size:13px;} QPushButton:hover {background:#c7e0ff;}")
         self.layout().addWidget(self.sessions, 0, Qt.AlignHCenter)
 
+    @property
+    def memory_path(self):
+        if self._memory_path is not None:
+            return self._memory_path
+        from core import chat as core_chat
+        return core_chat.HISTORY_FILE.parent / storage.MEMORIES
+
+    @memory_path.setter
+    def memory_path(self, value):
+        self._memory_path = Path(value) if value is not None else None
+
+    def close_history_menu(self):
+        menu, self.history_menu = self.history_menu, None
+        if menu is not None:
+            menu.close()
+            menu.deleteLater()
+
+    def close_remember_dialog(self):
+        dialog, self.remember_dialog = self.remember_dialog, None
+        if dialog is not None:
+            dialog.close()
+            dialog.deleteLater()
+
     def clear(self):
+        self.close_history_menu()
+        self.close_remember_dialog()
         self.records = []
         super().clear(keep=self.earlier)
 
     def display(self, records, keyword=""):
+        self.close_history_menu()
+        self.close_remember_dialog()
         if records is None:
             self.show_empty("暂时无法读取聊天记录")
             return
@@ -117,6 +241,62 @@ class HistoryView(InfoPage):
         self.start = len(records)
         if records:
             self.load_earlier()
+
+    def remember_menu(self, bubble, record, pos):
+        """只给保存过的用户消息增加「让 Doro 记住」，标准菜单里的复制继续保留。"""
+        if record.get("role") != "user" or not isinstance(record.get("content"), str):
+            return None
+        selected = bubble.textCursor().selectedText().replace("\u2029", "\n")
+        text = selected if selected.strip() else record["content"]
+        menu = bubble.createStandardContextMenu()
+        menu.setStyleSheet(HISTORY_MENU_STYLE)
+        remember = QAction("让 Doro 记住", menu)
+        remember.triggered.connect(
+            lambda checked=False: QTimer.singleShot(0, lambda: self.open_remember(record, text)))
+        first = menu.actions()[0] if menu.actions() else None
+        if first is not None:
+            menu.insertAction(first, remember)
+            menu.insertSeparator(first)
+        else:
+            menu.addAction(remember)
+        if self.history_menu is not None:
+            self.history_menu.close()
+        self.history_menu = menu
+
+        def closed():
+            if self.history_menu is menu:
+                self.history_menu = None
+            menu.deleteLater()
+
+        menu.aboutToHide.connect(closed)
+        return menu
+
+    def open_remember(self, record, text):
+        if record not in self.records:
+            return None
+        self.close_remember_dialog()
+        dialog = RememberDialog(self, text, self.save_remembered)
+        self.remember_dialog = dialog
+
+        def finished(result):
+            if self.remember_dialog is dialog:
+                self.remember_dialog = None
+            dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        dialog.input.setFocus()
+        return dialog
+
+    def save_remembered(self, text):
+        if self.panel.dialogue.current:
+            return False, "Doro 正在处理消息，请稍后再试。"
+        ok, changed, problem = long_term.save_selected(self.memory_path, text)
+        if not ok:
+            return False, problem
+        return True, ""
 
     def position_records(self, minimum, maximum):
         # Qt 在气泡排版后才知道滚动范围。首次打开贴底，往前翻时保留一行上下文。
@@ -136,6 +316,9 @@ class HistoryView(InfoPage):
             mine = record["role"] == "user"
             bubble = Bubble(record["content"], mine, self.width() - 86)
             bubble.setToolTip(f"第 {i + 1} 条消息")
+            if mine:
+                bubble.menu_provider = lambda widget, point, rec=record: self.remember_menu(
+                    widget, rec, point)
             self.rows.insertWidget(i - self.start + 1, bubble, 0, Qt.AlignRight if mine else Qt.AlignLeft)
 
         self.position_records(bar.minimum(), bar.maximum())

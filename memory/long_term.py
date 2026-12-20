@@ -1,14 +1,15 @@
 """长期记忆的读写和本地指令。文件单独存放，所有会话共享长期记忆。"""
 import json
 import re
+from copy import deepcopy
 from datetime import date
 
 from character.identity import NAME
 from core.interaction import say
 from memory.chat_commands import confirm_delete
-from memory.conversations import get_last_message
+from memory.conversations import get_last_message, load_book
 from time_system.network_clock import beijing_now
-from services import diagnostics
+from services import diagnostics, history_store
 from services.storage import save_json
 
 KINDS = ("基础", "事件", "情感", "共同")
@@ -63,13 +64,14 @@ def load_memory(path, *, notify=True):
         return None
 
 
-def save_memory(path, data):
+def save_memory(path, data, *, notify=True):
     try:
         save_json(path, data)
         return True
     except (OSError, ValueError) as error:
         diagnostics.record("memory", error)
-        say("  记忆未保存，请检查文件权限和磁盘空间。")
+        if notify:
+            say("  记忆未保存，请检查文件权限和磁盘空间。")
         return False
 
 
@@ -137,6 +139,40 @@ def save_manual(path, data, text, start, number=None):
         if save_memory(path, data) and (number is not None or data["start"] != old_start):
             from character import thoughts
             thoughts.clear(path.parent)
+
+
+def save_selected(path, text):
+    """把聊天记录中确认的一句话保存为手动记忆，返回 (成功, 是否写入, 失败原因)。
+
+    先在副本上校验和修改，只有成功写入磁盘后才算保存，失败时磁盘和文件内容保持一致。
+    同一句话已经手动保存时安静返回成功，不重复写入。
+    """
+    if not isinstance(text, str):
+        return False, False, "请写 1 到 180 字的内容，避免密码、联系方式等隐私。"
+    data = load_memory(path, notify=False)
+    if data is None:
+        return False, False, "无法读取长期记忆，原文件已保留。"
+    updated = deepcopy(data)
+    old_texts = {item["id"]: normalized(item["text"]) for item in data["items"]}
+    changed, problem = remember(updated, text, updated["start"])
+    if problem:
+        return False, False, problem
+    if not changed:
+        return True, False, ""
+    replaced = any(old_texts.get(item["id"]) not in (None, normalized(item["text"]))
+                   for item in updated["items"])
+    if replaced:
+        try:
+            book = load_book(history_store.active_path(path.parent))
+        except (OSError, ValueError, RecursionError):
+            return False, False, "无法核对聊天记录，记忆未修改。请检查当前保存位置。"
+        updated["start"] = max(book["next_pos"], data["start"])
+    if not save_memory(path, updated, notify=False):
+        return False, False, "记忆未保存，请检查文件权限和磁盘空间。"
+    if replaced:
+        from character import thoughts
+        thoughts.clear(path.parent)
+    return True, True, ""
 
 
 EMPTY_HINT = "还没有长期记忆。可以输入「记住 我喜欢看海」保存一条。"
@@ -281,6 +317,12 @@ def save_suggestions(path, data, message, suggestions, start):
         return
     if not suggestions or not can_extract(message):
         return
+    # 生成本轮回复期间，用户可能已经从聊天记录保存了手动记忆。
+    # 重新读取最新快照，只把本轮建议合并进去，避免把旧快照整份写回。
+    latest = load_memory(path, notify=False)
+    if latest is None or latest["mode"] != "自动":
+        return
+    updated = deepcopy(latest)
     changed = False
     for suggestion in suggestions[:2]:
         if not isinstance(suggestion, dict) or suggestion.get("kind") not in KINDS:
@@ -294,8 +336,8 @@ def save_suggestions(path, data, message, suggestions, start):
         if not re.search(r"(?:^|[\s，,。！!、；;：:])" + re.escape(text.strip().rstrip("。！!.")) +
                          r"(?=$|[\s，,。！!、；;：:.])", message):
             continue
-        updated, _ = remember(data, text, start, suggestion["kind"])
-        if updated:
+        updated_ok, _ = remember(updated, text, max(start, latest["start"]), suggestion["kind"])
+        if updated_ok:
             changed = True
     if changed:
-        save_memory(path, data)
+        save_memory(path, updated)

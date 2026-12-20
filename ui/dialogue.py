@@ -1,4 +1,6 @@
 """桌面聊天节奏。只在 Qt 主线程运行，计时器不会占住输入框。"""
+from dataclasses import dataclass
+
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QLineEdit
 
@@ -26,12 +28,23 @@ class MessageEntry(QLineEdit):
         return self.preedit or bool(self.text().strip())
 
 
+@dataclass
+class PendingMessage:
+    """一条已显示、尚未提交的待发消息。bubble 用于原位修改或撤回。"""
+    text: str
+    bubble: object = None
+    editable: bool = True
+    kind: str = "pending"  # correction / paused 标记随原句恢复的暂存项
+    paired: object = None  # 撤回这条消息时一并移除的暂存项
+
+
 class Dialogue(QObject):
     def __init__(self, panel):
         super().__init__(panel)
         self.panel = panel
-        self.lines = []
+        self.messages = []
         self.current = ""     # 唯一已经交给聊天线程、等待完成的输入
+        self.current_items = []
         self.playing = None
         self.override = ""
         self.held = False
@@ -39,6 +52,9 @@ class Dialogue(QObject):
         self.delivered = False
         self.deferred = ""
         self.paused_input = ""
+        self.paused_items = []
+        self.editing = None
+        self.menu_open = False
         self.online_label = ""
         self.sync_pending = False
         self.expiry = QTimer(self)
@@ -50,14 +66,21 @@ class Dialogue(QObject):
         panel.entry.textChanged.connect(self.draft_changed)
         panel.entry.composing.connect(self.draft_changed)
 
+    @property
+    def lines(self):
+        return [item.text for item in self.messages]
+
     def expire(self):
         self.paused_input = ""
-        if self.held and not self.lines:
+        self.paused_items = []
+        if self.held and not self.messages:
             self.held = False
             self.refresh()
 
     def shortcut(self):
-        if self.lines:
+        if self.editing is not None:
+            self.panel.set_state("先保存或取消修改", True)
+        elif self.messages:
             self.flush()
         elif self.held:
             self.accept("接着说")
@@ -66,7 +89,7 @@ class Dialogue(QObject):
         self.panel.entry.setFocus()
 
     def refresh(self):
-        buffered = bool(self.lines)
+        buffered = bool(self.messages)
         if self.held:
             label = "等你说完"
         elif buffered and not self.due:
@@ -90,46 +113,63 @@ class Dialogue(QObject):
         self.panel.finish.setText(label)
         self.panel.finish.setToolTip(tip)
         self.panel.finish.setVisible(bool(not self.due and (buffered or can_pause or self.held)))
-        self.panel.finish.setEnabled(label == "等等" or not self.panel.entry.drafting())
+        self.panel.finish.setEnabled((label == "等等" or not self.panel.entry.drafting())
+                                     and self.editing is None)
 
     def draft_changed(self):
         if self.playing and self.panel.entry.drafting():
             self.panel.reply_timer.start(1700)
         if self.held:
             self.refresh()
-        if self.lines:
+        if self.messages:
             self.wait.stop()
             self.due = False
-            if not self.held and not self.panel.entry.drafting():
-                self.wait.start(turns.delay_ms(self.lines[-1]))
+            self.resume_submit()
             self.refresh()
 
-    def dispatch(self, text):
+    def resume_submit(self):
+        """菜单或编辑结束后，按现有等待规则继续自动提交或补发。"""
+        self.wait.stop()
+        if (not self.messages or self.held or self.menu_open or self.editing is not None
+                or self.panel.entry.drafting()):
+            return
+        if self.due:
+            QTimer.singleShot(0, self.flush)
+        else:
+            self.wait.start(turns.delay_ms(self.messages[-1].text))
+
+    def dispatch(self, text, source=None):
         if turns.time_query(text) == "同步时间":
             self.sync_pending = True
         self.current = text
+        self.current_items = list(source or [])
         self.delivered = False
         self.override = ""
         self.refresh()
         self.panel.submitted.emit(text)
 
     def flush(self):
-        if not self.lines or self.panel.entry.drafting():
+        if not self.messages or self.panel.entry.drafting():
+            return
+        if self.editing is not None or self.menu_open:
             return
         self.wait.stop()
         self.held = False
         self.due = True
         if not self.current:
-            text = "\n".join(self.lines)
-            self.lines.clear()
+            items = list(self.messages)
+            text = "\n".join(item.text for item in items)
+            self.messages.clear()
             self.due = False
-            self.dispatch(text)
+            self.panel.trim_bubbles()
+            self.dispatch(text, source=items)
         else:
             self.refresh()
 
     def answered(self, label):
         self.online_label = label
         self.current = ""
+        self.current_items = []
         self.override = ""
         if self.deferred:
             command, self.deferred = self.deferred, ""
@@ -158,7 +198,7 @@ class Dialogue(QObject):
         # 页面操作不作为用户发言，包括排在当前回复之后的查询。
         echo = (not turns.page_query(text) and turns.time_query(text) != "同步时间"
                 and not text.startswith(("新建对话", "新建会话", "切换对话", "切换会话")))
-        if self.lines and not query:
+        if self.messages and not query:
             self.panel.set_state("先发完或输入「算了」", True)
             return False
         if self.current:
@@ -173,6 +213,7 @@ class Dialogue(QObject):
         if not query:
             self.held = False
             self.paused_input = ""
+            self.paused_items = []
         if echo:
             self.panel.add_bubble(text, mine=True)
         self.dispatch(text)
@@ -181,6 +222,9 @@ class Dialogue(QObject):
     def accept(self, text):
         """按回车或点发送。每条先显示，空输入框再按一次立即交给聊天线程。"""
         if not self.online_label or self.panel.entry.preedit:
+            return False
+        if self.editing is not None:
+            self.panel.set_state("先保存或取消修改", True)
             return False
         if (self.current and turns.is_local(self.current) and not turns.is_query(self.current)
                 and turns.control(self.current) != "resume"):
@@ -191,18 +235,21 @@ class Dialogue(QObject):
             return False
         action = turns.control(text)
         if action in ("pause", "drop"):
-            cancelled_batch = bool(self.lines)
+            cancelled_batch = bool(self.messages)
             self.wait.stop()
             self.due = False
             self.held = action == "pause"
             if self.held:
                 self.expiry.start(300_000)
             if not self.held:
-                self.lines.clear()
+                self.messages.clear()
                 self.paused_input = ""
+                self.paused_items = []
+                self.panel.trim_bubbles()
             if self.current:
                 if self.held and not self.delivered and not turns.is_local(self.current):
                     self.paused_input = self.current
+                    self.paused_items = self._locked_items(self.current_items, self.current, "paused")
                 if not self.held and self.delivered:
                     self.deferred = "算了"
                 self.interrupt(action)
@@ -215,7 +262,8 @@ class Dialogue(QObject):
         if action == "resume":
             self.held = False
             self.paused_input = ""
-            if self.lines:
+            self.paused_items = []
+            if self.messages:
                 self.panel.entry.clear()
                 self.flush()
                 return True
@@ -233,9 +281,12 @@ class Dialogue(QObject):
         if turns.is_local(text):
             return self.command(text)
 
+        restored_locked = []
         if self.paused_input:
-            self.lines.insert(0, self.paused_input)
+            restored_locked = self._locked_items(self.paused_items, self.paused_input, "paused")
+            self.messages[0:0] = restored_locked
             self.paused_input = ""
+            self.paused_items = []
         if self.playing:
             decision = turns.playback(text, self.playing.energy, self.playing.importance)
             if decision == "pause":
@@ -245,16 +296,105 @@ class Dialogue(QObject):
             else:
                 self.panel.reply_timer.start(1300)
         elif (self.current and not self.delivered and not turns.is_local(self.current) and not self.override
-              and not self.lines and turns.corrects(text)):
+              and not self.messages and turns.corrects(text)):
             # 在第一句显示前更正，合并原问题和更正。已经送达的句子不能撤回。
-            self.lines.insert(0, self.current)
+            restored_locked = self._locked_items(self.current_items, self.current, "correction")
+            self.messages[0:0] = restored_locked
             self.interrupt("drop")
 
-        self.panel.add_bubble(text, mine=True)
-        self.lines.append(text)
+        bubble = self.panel.add_bubble(text, mine=True)
+        item = PendingMessage(text, bubble)
+        for locked in restored_locked:
+            locked.paired = item
+        self.messages.append(item)
         self.held = self.due = False
         self.draft_changed()
         return True
+
+    @staticmethod
+    def _locked_items(items, text, kind="pending"):
+        restored = [PendingMessage(item.text, item.bubble, False, kind) for item in items]
+        return restored or [PendingMessage(text, None, False, kind)]
+
+    def pending_for(self, bubble):
+        for item in self.messages:
+            if item.bubble is bubble and item.editable:
+                return item
+        return None
+
+    def menu_opened(self):
+        self.menu_open = True
+        self.wait.stop()
+
+    def menu_closed(self):
+        self.menu_open = False
+        self.resume_submit()
+        self.refresh()
+
+    def begin_edit(self, bubble):
+        item = self.pending_for(bubble)
+        if item is None or self.editing is not None:
+            return None
+        self.editing = item
+        self.wait.stop()
+        return item.text
+
+    def finish_edit(self, text):
+        if self.editing is None:
+            return False, ""
+        clean = text.strip()
+        if not clean:
+            return False, "消息不能为空"
+        if turns.is_local(clean):
+            return False, "不能改成指令，原句已保留"
+        item = self.editing
+        item.text = clean
+        if item.bubble is not None:
+            item.bubble.update_text(clean)
+        self.editing = None
+        self.resume_submit()
+        self.refresh()
+        return True, ""
+
+    def cancel_edit(self):
+        if self.editing is None:
+            return
+        self.editing = None
+        self.resume_submit()
+        self.refresh()
+
+    def withdraw(self, bubble):
+        item = self.pending_for(bubble)
+        if item is None or self.editing is not None:
+            return False
+        linked = [message for message in self.messages if message.paired is item]
+        self.messages.remove(item)
+        kinds = set()
+        for message in linked:
+            if message in self.messages:
+                self.messages.remove(message)
+                kinds.add(message.kind)
+        if "correction" in kinds:
+            self.restore_corrected_reply()
+        if "paused" in kinds:
+            self.restore_pause_state()
+        if not self.messages:
+            self.wait.stop()
+            self.due = False
+        self.resume_submit()
+        self.refresh()
+        return True
+
+    def restore_corrected_reply(self):
+        """撤掉更正后，原本还在路上的回复可以照常显示，不重发原句。"""
+        if self.current and not self.delivered and self.override == "drop":
+            self.override = ""
+
+    def restore_pause_state(self):
+        """手动暂停后追加再撤回，回到等待「接着说」的暂停状态。"""
+        self.held = True
+        self.due = False
+        self.expiry.start(300_000)
 
     def play(self, job):
         if self.override:

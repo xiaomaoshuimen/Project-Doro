@@ -2,12 +2,16 @@
   #define BuildDir "..\.."
 #endif
 
+#ifndef DoroVersion
+  #error Run build.ps1 to read the version from pyproject.toml
+#endif
+
 [Setup]
 AppId={{EE7B034F-D76B-41D4-8C92-0252DFD2E110}
 AppName=Doro 体验版
-AppVersion=0.9.1
-AppVerName=Doro 体验版 0.9.1
-VersionInfoVersion=0.9.1.0
+AppVersion={#DoroVersion}
+AppVerName=Doro 体验版 {#DoroVersion}
+VersionInfoVersion={#DoroVersion}.0
 VersionInfoDescription=Doro 桌面伙伴安装程序
 VersionInfoProductName=Doro 体验版
 DefaultDirName={localappdata}\Programs\DoroPreview
@@ -30,7 +34,7 @@ CloseApplications=yes
 RestartApplications=no
 Uninstallable=not IsCheck
 UsePreviousAppDir=yes
-UsePreviousTasks=no
+UsePreviousTasks=yes
 UsePreviousGroup=no
 ChangesEnvironment=no
 
@@ -39,7 +43,7 @@ Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Messages]
 WelcomeLabel1=欢迎安装 Doro 体验版
-WelcomeLabel2=这次 Doro 带来了三套形象。默认是会摇摆的 Doro，右键点她，选「切换形象」还能换成歪头或四脚。%n%n本版自带运行环境，不包含开发版的密钥和聊天记录。首次见面时可以跳过密钥配置，稍后在「设置 → 模型连接」中填写。
+WelcomeLabel2=即将安装 Doro 体验版 {#DoroVersion}。程序自带运行环境。重新安装时，聊天记录、长期记忆和设置仍保存在原来的位置。%n%n首次见面时可以跳过密钥配置，稍后在「设置 → 模型连接」中填写。
 FinishedLabel=安装完成。单击桌面上的 Doro 就能和她打招呼。%n%n以后可以从桌面或开始菜单打开「Doro 体验版」。
 SelectDirDesc=你希望把 Doro 安装在哪里？
 
