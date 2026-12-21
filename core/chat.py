@@ -9,7 +9,7 @@ from pathlib import Path
 from openai import APIConnectionError, APIStatusError
 
 from services.billing import record_usage
-from memory import lifecycle
+from memory import impressions, lifecycle
 from memory.conversations import append_turn, commit, current, flatten, load_book, messages, recent_turns
 from character import emotions, expression, growth, interests, needs, personality, thoughts
 from character.identity import NAME
@@ -19,6 +19,7 @@ from core.interaction import ask, say, deliver, reply_parts
 from core.turns import BubbleReply, confirmed_text, control, is_local, is_query
 from core.commands import handle_local_command, set_usage_display, show_welcome
 from memory.prompt import Reaction
+from memory.recall import filter_turns
 from memory.long_term import PRIVATE, load_memory, save_suggestions
 from core.model import Connection, close_client, create_client, generate_reply, open_client
 from time_system.network_clock import beijing_now
@@ -165,22 +166,33 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
     tone = personality.reply_tone(text, [row["assistant"] for row in rows[-3:]], now.hour, closing=closing)
     plan = thoughts.plan(link.root, book, memory, profile, now, rows, text, mood, focus,
                          settings["thinking"]["mode"])
+    impression = None
+    if memory and memory.get("clues") and lifecycle.signal(text) == "活跃" and not lifecycle.playful(text):
+        impression = impressions.context(
+            book, memory, message, now.date(), graph=profile["topics"] if profile else {},
+            can_ask=bool(profile and not focus.avoid and thoughts.allowed(text) and plan.score >= 35
+                         and not plan.candidate and not expression.BRIEF.search(text)),
+        )
+        if impression:
+            prompt_memory = dict(prompt_memory, impression=impression)
     price_info = get_current_price(model=model["name"])
     sent = time.monotonic()
     try:
         reply, usage, suggestions, reaction, *hints = generate_reply(
             client, history, prompt_memory, previous=previous, first=session.first_meeting,
-            session=session, settings=settings, mood=mood, focus=cue + tone + plan.style,
-            expression=expression.hint(plan.score, text), thought=plan.propose,
+            session=session, settings=settings, mood=mood, focus=cue + plan.style,
+            expression=expression.hint(plan.score, text) + "\n" + tone, thought=plan.propose,
             pending=plan.candidate["idea"] if plan.candidate else "",
         )
     except (APIConnectionError, APIStatusError) as error:
+        diagnostics.memory_result(reason="incomplete")
         diagnostics.record("request", error)
         link.failed(error, client)
         return
     received = time.monotonic()
 
     if not reply:
+        diagnostics.memory_result(reason="incomplete")
         diagnostics.record("incomplete")
         say(f"{NAME}：这次没有收到完整回复，未保存对话或记忆。")
         if usage is not None:
@@ -202,7 +214,8 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
     topic = lifecycle.classify(message, pos, now, before, hints[0] if hints else None)
     turn = PendingTurn(target, local, reply, reply_parts(reply), memory, suggestions,
                        mood, reaction, profile, focus.importance, sent, received, topic,
-                       plan=plan, idea=hints[1] if len(hints) > 1 else None)
+                       plan=plan, idea=hints[1] if len(hints) > 1 else None,
+                       checked=impression["话题"] if impression and "依据" not in impression else None)
     return present(turn, link.root, book, session)
 
 
@@ -226,9 +239,11 @@ class PendingTurn:
     expires: float = 0
     plan: thoughts.Plan | None = None
     idea: dict | None = None
+    checked: str | None = None
 
 
 def present(turn, root, book, session):
+    diagnostics.memory_result(reason="incomplete")
     count, pause = deliver(turn.parts[turn.shown:], growth.energy(turn.mood), turn.importance)
     first = turn.shown == 0
     turn.shown += count
@@ -279,8 +294,12 @@ def present(turn, root, book, session):
     text = confirmed_text(message)
     state = lifecycle.signal(text)
     # 一次测试不进入长期记忆。结束普通话题仍可保留用户明确分享的事实。
-    if not (state == "结束" and "测试" in text) and state != "封存":
-        save_suggestions(root / storage.MEMORIES, turn.memory, text, turn.suggestions, start)
+    if not (state == "结束" and "测试" in text) and state != "封存" and not lifecycle.playful(text):
+        save_suggestions(root / storage.MEMORIES, turn.memory, message, turn.suggestions, start,
+                         attention=turn.importance, changes=turn.reaction.changes if turn.reaction else None,
+                         today=replied_at.date().isoformat(), book=book, checked=turn.checked)
+    else:
+        diagnostics.memory_result(reason="filtered")
     if state not in ("结束", "暂停") and turn.topic.state not in ("结束", "暂停"):
         growth.learn(root, turn.profile, turn.history, replied_at, turn.reaction)
     created = thoughts.finish(root, book, turn.memory, turn.profile, replied_at, turn.plan,
@@ -312,7 +331,7 @@ def close_latest(target, book, root):
 
 def prepare_context(book, memory, rows, message, greeting, now, profile):
     """筛掉过期或已翻篇的内容。时间提示始终使用真实的上次聊天时间。"""
-    selected = lifecycle.select(rows, message, now, profile)
+    selected = filter_turns(lifecycle.select(rows, message, now, profile), memory, confirmed_text(message))
     history = flatten(selected)
     notice = greeting() if greeting else None
     if isinstance(notice, BubbleReply):

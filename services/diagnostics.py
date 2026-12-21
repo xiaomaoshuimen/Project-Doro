@@ -59,6 +59,43 @@ _logger.propagate = False
 _logger.setLevel(logging.DEBUG)
 _root = None
 _unavailable = False
+_last_memory = None
+_MEMORY_REASONS = {
+    "ok": "已处理",
+    "disabled": "自动记忆未开启",
+    "filtered": "本轮未通过记忆筛选",
+    "no_match": "没有找到可确认的内容",
+    "incomplete": "本轮回复未完成",
+    "unavailable": "无法读取长期记忆",
+    "unchanged": "已有记录无需更新",
+    "failed": "保存失败",
+    "changed": "记忆在本轮发生变动，已跳过写入",
+}
+
+
+def memory_result(*, local=0, model=0, duplicates=0, candidates=0, saved=0, reason="ok"):
+    """只在本次运行的内存中保留最后一轮计数和原因，不经过日志系统。"""
+    global _last_memory
+    counts = local, model, duplicates, candidates, saved
+    with _lock:
+        if _root is None:
+            return
+        if (type(reason) is not str or reason not in _MEMORY_REASONS
+                or any(type(n) is not int or not 0 <= n <= 99999 for n in counts)):
+            _last_memory = None
+            return
+        _last_memory = (*counts, reason)
+
+
+def _memory_summary(root):
+    with _lock:
+        result = _last_memory if root == _root else None
+    if result is None:
+        return ""
+    local, model, duplicates, candidates, saved, reason = result
+    return (f"\n上一轮自动记忆　{_MEMORY_REASONS[reason]}\n"
+            f"本地识别 {local} 条 · 模型建议 {model} 条 · 合并重复 {duplicates} 条\n"
+            f"待确认 {candidates} 条 · 新增或更新 {saved} 条")
 
 
 class LocalLog(RotatingFileHandler):
@@ -152,9 +189,11 @@ def record(event, error=None, *, tb=None):
 @contextmanager
 def session(root, *, on_ui_error=None):
     """在取得数据锁之后打开日志。退出时还原进程原有的异常处理器。"""
-    global _root
+    global _root, _last_memory
     from services.config import load_config
-    _root = root
+    with _lock:
+        _root = root
+        _last_memory = None
     configure(root, load_config(root)["diagnostics"])
     original, thread_original = sys.excepthook, threading.excepthook
     showing_alert = False
@@ -190,6 +229,7 @@ def session(root, *, on_ui_error=None):
         with _lock:
             _close()
             _root = None
+            _last_memory = None
 
 
 # 查看和复制只接受本程序的事件格式，忽略外部追加的普通文本。
@@ -237,7 +277,7 @@ def summary(root):
     if problem:
         status = "读写异常"
     return (f"Doro 运行诊断\n本地日志　{status} · {size / 1000:.1f} KB\n"
-            f"最近错误　{last or '暂无记录'}")
+            f"最近错误　{last or '暂无记录'}" + _memory_summary(root))
 
 
 def clear(root):

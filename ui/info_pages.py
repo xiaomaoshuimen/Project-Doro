@@ -324,6 +324,13 @@ class HistoryView(InfoPage):
         self.position_records(bar.minimum(), bar.maximum())
 
 
+def memory_stage(item):
+    """查看、编辑和删除预览共用标识，避免把已纠正的误解称作过去的事实。"""
+    if item.get("corrected"):
+        return "已纠正"
+    return "以前" if item.get("ended") else ""
+
+
 class MemoryView(InfoPage):
     def __init__(self, panel):
         super().__init__(panel, "长期记忆", "memory")
@@ -434,7 +441,18 @@ class MemoryView(InfoPage):
             stack.setSpacing(4)
             bubble = Bubble(item["text"], False, self.width() - 54)
             stack.addWidget(bubble, 0, Qt.AlignLeft)
-            note = caption(f"  {item['kind']}  ·  {item['source']}  ·  {item['date']}", "#59769e", 11)
+            details = [item["kind"], item["source"], item["date"]]
+            stage = memory_stage(item)
+            if stage:
+                details.insert(0, stage)
+            if item.get("mentions", 1) > 1:
+                details.append(f"提过 {item['mentions']} 次")
+            note = caption("  " + "  ·  ".join(details), "#59769e", 11)
+            note.setWordWrap(True)
+            if item.get("corrected"):
+                note.setToolTip("这条记录已被纠正。")
+            elif item.get("ended"):
+                note.setToolTip(f"从 {item['ended']} 起归为过往记忆")
             stack.addWidget(note)
             self.rows.insertWidget(self.rows.count() - 1, tile, 0, Qt.AlignTop)
         self.more.setVisible(self.rows.count() - 1 < len(self.matches))

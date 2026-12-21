@@ -188,6 +188,20 @@ class LifecycleFlowTests(unittest.TestCase):
         with patch("character.personality.random.random", return_value=0.99):
             self.assertNotIn(personality.KAOMOJI, self.ask("今天真不错"))
 
+    def test_current_tone_wins_over_earlier_stiff_reply_and_hidden_notes(self):
+        self.ask("刚忙完", "请问还有什么可以帮您的吗？")
+        self.now.return_value += timedelta(hours=10)
+        self.ask("今天好累啊")
+        messages = self.replies.call_args.kwargs["messages"]
+        system = messages[0]["content"]
+        sample = "辛苦啦，过来抱抱。\n今晚就别为难自己了嘛。"
+        self.assertIn("旧回复只用于理解前文", system)
+        self.assertGreater(system.index(sample), system.index(personality.REPLY_RULES))
+        self.assertNotIn("以后喜欢的歌", system)
+        self.assertNotIn(sample, str(messages[1:]))
+        self.assertNotIn("今晚就别为难自己", str(chat.load_history()))
+        self.assertEqual(self.replies.call_count, 2)
+
     def test_playfulness_respects_boundaries_and_serious_requests(self):
         with patch("character.personality.random.random", return_value=0):
             for text in ("不用安慰我，我想静静", "帮我分析这个报错", "先不聊了", "今天我好难过"):

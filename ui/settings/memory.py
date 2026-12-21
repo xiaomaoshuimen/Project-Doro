@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QListWidget, QLis
 from memory import long_term
 from memory.conversations import load_book
 from services import history_store, storage
+from ui.info_pages import memory_stage
 from ui.pet_ui import confirm_removal
 from ui.settings import require_idle
 
@@ -94,7 +95,9 @@ class MemoryPage(QWidget):
         keyword = keyword.strip().casefold()
         for index, memory in enumerate(items):
             if keyword in memory["text"].casefold():
-                item = QListWidgetItem(" ".join(memory["text"].split()))
+                stage = memory_stage(memory)
+                prefix = f"【{stage}】" if stage else ""
+                item = QListWidgetItem(prefix + " ".join(memory["text"].split()))
                 item.setData(Qt.UserRole, index)
                 self.list.addItem(item)
         count = self.list.count()
@@ -110,6 +113,8 @@ class MemoryPage(QWidget):
             self.empty.setText("无法读取长期记忆，原文件已保留。")
         elif items:
             self.empty.setText("没有匹配的记忆，试试其他关键词。")
+        elif self.snapshot.get("clues"):
+            self.empty.setText("还没有长期记忆。可点「清空全部记忆」移除暂存的待确认线索。")
         else:
             self.empty.setText("还没有长期记忆。和 Doro 聊天时可以说「记住 我喜欢看海」。")
 
@@ -132,9 +137,13 @@ class MemoryPage(QWidget):
         available = bool(self.snapshot and self.snapshot["items"]) and not dirty
         self.search.setEnabled(available)
         self.delete_button.setEnabled(available and self.selected is not None)
-        self.clear_button.setEnabled(available)
-        self.tip.setText("先保存或还原这次修改，再管理其他记忆。" if dirty else
-                         "修改或删除后，旧聊天仍可查看，但不会再发给模型。")
+        clues = bool(self.snapshot and self.snapshot.get("clues"))
+        self.clear_button.setEnabled(available or (clues and not dirty))
+        tip = ("先保存或还原这次修改，再管理其他记忆。" if dirty else
+               "修改或删除后，旧聊天仍可查看，但不会再发给模型。")
+        if clues and dirty:
+            tip = "保存修改也会清空全部待确认线索。"
+        self.tip.setText(tip)
         self.can_save.emit(dirty and 0 < len(text) <= 180)
 
     def cancel(self):
@@ -155,6 +164,9 @@ class MemoryPage(QWidget):
         # 二次确认窗口打开期间，其他程序有可能改过原文件。
         if long_term.load_memory(self.path) != self.snapshot:
             raise ValueError("记忆已变化或无法读取，请返回设置首页，重新打开长期记忆后再修改。")
+        # 手动纠正或删除后，不能再从旧线索推导出刚才的判断。
+        updated.pop("clues", None)
+        updated.pop("last_check", None)
         if not long_term.save_memory(self.path, updated):
             raise ValueError("记忆没有保存，请检查磁盘空间和文件权限。")
         self.snapshot = updated
@@ -179,19 +191,26 @@ class MemoryPage(QWidget):
         return confirm_removal(self, preview, clear_all=clear_all)
 
     def remove(self, *, clear_all):
-        if self.undo.isEnabled() or not self.snapshot or not self.snapshot["items"]:
+        if self.undo.isEnabled() or not self.snapshot:
             return
         target = self.selected
+        total = len(self.snapshot["items"])
+        clues = bool(self.snapshot.get("clues"))
         if clear_all:
-            total = len(self.snapshot["items"])
+            if not total and not clues:
+                return
             hidden = total - self.list.count()
-            preview = f"确定清空全部 {total} 条长期记忆吗？"
+            preview = f"确定清空全部 {total} 条长期记忆吗？" if total else "确定清空全部待确认线索吗？"
             if hidden:
                 preview += f"\n这也包括当前搜索结果中未显示的 {hidden} 条。"
         elif target:
-            preview = f"确定删除这条长期记忆吗？\n\n「{target['text']}」"
+            stage = memory_stage(target)
+            label = f"{stage}的记忆" if stage else "长期记忆"
+            preview = f"确定删除这条{label}吗？\n\n「{target['text']}」"
         else:
             return
+        if clues and total:
+            preview += "\n这也会清空全部待确认线索。"
         preview += "\n\n所有对话共享长期记忆。确认后立即生效，无法撤销。聊天记录会保留。"
         try:
             require_idle(self.pet)
@@ -211,5 +230,7 @@ class MemoryPage(QWidget):
             self.search.clear()  # 触发 filter_items，清空搜索词和编辑框。
         else:
             self.filter_items(self.search.text())
-        self.tip.setText("已清空全部长期记忆。聊天记录已保留。" if clear_all else
-                         "已删除这条记忆。聊天记录已保留。")
+        action = "已清空全部长期记忆" if clear_all else "已删除这条记忆"
+        if clues:
+            action = action + "并清空全部待确认线索" if total else "已清空全部待确认线索"
+        self.tip.setText(action + "。聊天记录已保留。")

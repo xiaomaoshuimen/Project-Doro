@@ -54,7 +54,10 @@ class ThoughtChatTests(unittest.TestCase):
     def test_hidden_idea_survives_restart_then_is_shared_once(self):
         self.seed()
         self.assertEqual([row["content"] for row in chat.load_history()], [REQUEST, "我喜欢跳跃一点的。"])
-        self.assertFalse((self.root / storage.MEMORIES).exists())
+        from memory.long_term import load_memory
+        records = load_memory(self.root / storage.MEMORIES)["items"]
+        self.assertEqual([record["text"] for record in records], ["我也喜欢音乐"])
+        self.assertNotIn(IDEA, str(records))
         local = self.run_chat("查看表达欲", "查看自主思考")
         self.assertIn("/100", local)
         self.assertIn("自主思考", local)

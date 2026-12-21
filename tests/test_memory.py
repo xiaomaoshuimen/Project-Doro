@@ -278,7 +278,8 @@ class TestMemory(unittest.TestCase):
             self.assertIn("你平时喜欢跳什么舞？", out)
             self.assertNotIn("<DORO_MEMORY>", out)
             self.assertEqual(main.load_history()[-1]["content"], "你平时喜欢跳什么舞？")
-            self.assertEqual(self.items(), [])
+            self.assertEqual([item["text"] for item in self.items()], ["我喜欢跳舞"])
+        self.assertEqual(self.items()[0]["mentions"], 6)
         self.assertEqual(self.create.call_count, 6)
         self.assertEqual(billing.load_stats()["rounds"], 6)
         self.assertEqual(len(main.load_history()), 12)
@@ -288,7 +289,8 @@ class TestMemory(unittest.TestCase):
             self.create.return_value = response(reply=raw)
             self.chat("我在学 Python")
             self.assertEqual(main.load_history()[-1]["content"], raw)
-        self.assertFalse(self.path.exists())
+        self.assertEqual([item["text"] for item in self.items()], ["我在学 Python"])
+        self.assertEqual(self.items()[0]["mentions"], 4)
 
     def test_empty_body_cannot_create_memory(self):
         self.create.return_value = response("我叫小明", reply="")
@@ -380,7 +382,8 @@ class TestMemory(unittest.TestCase):
             self.create.return_value = response(fact)
             self.chat(message)
         self.chat("记住 我的验证码是1234")
-        self.assertEqual(self.items(), [])
+        # 截短的「看海」被拒绝，本地识别保留完整的「看海报」。
+        self.assertEqual([item["text"] for item in self.items()], ["我喜欢看海报"])
 
     def test_manual_and_pause_modes(self):
         self.chat("记住 我喜欢樱花", "关闭自动记忆")
@@ -394,7 +397,10 @@ class TestMemory(unittest.TestCase):
         self.chat("开启自动记忆", "我喜欢什么")
         self.assertIn("樱花", self.prompt())
         self.assertNotIn("response_format", self.create.call_args.kwargs)
+        self.assertNotIn("<DORO_MEMORY>", self.prompt())
+        self.chat("我喜欢草莓")
         self.assertIn("<DORO_MEMORY>", self.prompt())
+        self.assertEqual(self.items()[-1]["text"], "我喜欢草莓")
 
     def test_no_silent_overwrite_after_corruption(self):
         self.path.write_text('{"items":42}', encoding="utf8")

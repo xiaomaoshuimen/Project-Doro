@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from itertools import combinations
 
-from memory.long_term import PRIVATE
+from memory.extraction import PRIVATE
 
 
 # 左边是唯一允许写入文件的话题名。右边的关键词只用于本地匹配。
