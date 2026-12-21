@@ -70,7 +70,7 @@ class ChatMenuTests(unittest.TestCase):
 
     def test_switch_groups_and_choose_one_local_action(self):
         self.assertEqual([b.accessibleName() for b in self.menu.main.buttons],
-                         ["对话", "查看", "同步时间", "设置"])
+                         ["对话", "查看", "随便逛逛", "同步时间", "设置"])
         self.assertTrue({"查看时间", "查看相处时间", "查看聊天记录", "记忆帮助", "查看话题"}.isdisjoint(self.menu.items))
         self.assertIn("查看兴趣", self.menu.items)
         self.assertEqual([b.accessibleName() for b in self.menu.groups["对话"].buttons],

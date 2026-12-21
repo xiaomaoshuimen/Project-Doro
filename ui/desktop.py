@@ -30,6 +30,7 @@ from services import config, diagnostics, onboarding
 from ui.pet_ui import ChatPanel, FLAGS, MENU_STYLE
 from ui.pet_worker import ChatWorker
 from ui.update_ui import UpdateController
+from ui.explore_controller import ExploreController
 from services.storage import DataSessionError, ASSETS, DATA_DIR, PET_SETTINGS, ROOT, data_session, save_json
 
 
@@ -171,6 +172,7 @@ class Pet(QWidget):
         self.awareness = DesktopAwareness(self, initial["awareness"]["enabled"])
         self.bubbles = BubbleFlow(self)
         self.updater = UpdateController(self)
+        self.explorer = ExploreController(self)
         self.worker.ready.connect(self.ready)
         self.worker.connection_changed.connect(self.connection_changed)
         self.worker.playing.connect(self.play)
@@ -403,6 +405,7 @@ class Pet(QWidget):
     def ready(self, opening, connected):
         self.connected = connected
         self.updater.start()
+        self.explorer.start()
         self.schedule_thinking()
         if self.proactive and connected:
             self.greeting_timer.start()
@@ -704,12 +707,13 @@ class Pet(QWidget):
     def can_greet(self):
         return self.proactive and self.connected and self.is_idle() and self.awareness.can_contact()
 
-    def is_idle(self):
+    def is_idle(self, *, allow_page=None):
         return (self.isVisible() and not self.panel.busy
                 and self.drag_origin is None and QApplication.activePopupWidget() is None
                 and not self.panel.dialogue.sync_pending
                 and not self.feedback.pending and not self.feedback.waiting
-                and not self.panel.reading_page() and not self.panel.menu.isVisible()
+                and (not self.panel.reading_page() or self.panel.pages.currentWidget() is allow_page)
+                and not self.panel.menu.isVisible()
                 and not self.panel.entry.drafting() and not self.panel.dialogue.held
                 and not quiet(beijing_now(), self.rules) and QApplication.activeModalWidget() is None)
 
@@ -852,6 +856,7 @@ class Pet(QWidget):
         QApplication.quit()
 
     def shutdown(self):
+        self.explorer.stop()
         self.updater.stop()
         if self.intro is not None:
             self.intro.reject()

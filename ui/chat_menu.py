@@ -29,7 +29,7 @@ GROUPS = {
     ),
 }
 MAIN = (("对话", "chat", "对话"), ("查看", "view", "查看"),
-        ("同步时间", "sync", "同步时间"), ("设置", "settings", "设置"))
+        ("随便逛逛", "wish", "随便逛逛"), ("同步时间", "sync", "同步时间"), ("设置", "settings", "设置"))
 MARGIN, GAP = 10, 8
 STYLE = """
 QScrollArea, QWidget#rows {background:transparent; border:0;}
@@ -229,6 +229,8 @@ class ChatMenu(QWidget):
         self.hide()
         if command == "设置":
             self.panel.settings_requested.emit()
+        elif command == "随便逛逛":
+            self.panel.explore_requested.emit()
         else:
             self.panel.send(command)
 

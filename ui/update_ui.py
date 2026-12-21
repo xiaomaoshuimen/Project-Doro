@@ -221,6 +221,8 @@ class UpdateController(QObject):
 
     def _blocked(self):
         pet = self.pet
+        if getattr(getattr(pet, "explorer", None), "player", None) is not None:
+            return "正在看视频，请先在「随便逛逛」里结束观看。"
         panel, worker = pet.panel, pet.worker
         d = panel.dialogue
         if panel.entry.drafting() or panel.entry.text() or d.messages or d.editing:

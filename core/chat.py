@@ -14,7 +14,7 @@ from memory.conversations import append_turn, commit, current, flatten, load_boo
 from character import emotions, expression, growth, interests, needs, personality, thoughts
 from character.identity import NAME
 from core.initiative import latest_turn
-from core import decisions
+from core import decisions, explore
 from core.interaction import ask, say, deliver, reply_parts
 from core.turns import BubbleReply, confirmed_text, control, is_local, is_query
 from core.commands import handle_local_command, set_usage_display, show_welcome
@@ -175,6 +175,8 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
         )
         if impression:
             prompt_memory = dict(prompt_memory, impression=impression)
+    last_question = next((row["content"] for row in reversed(history[:-1]) if row["role"] == "user"), "")
+    discovery = explore.for_chat(link.root, text, now, last_question)
     price_info = get_current_price(model=model["name"])
     sent = time.monotonic()
     try:
@@ -183,6 +185,7 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
             session=session, settings=settings, mood=mood, focus=cue + plan.style,
             expression=expression.hint(plan.score, text) + "\n" + tone, thought=plan.propose,
             pending=plan.candidate["idea"] if plan.candidate else "",
+            **({"discovery": discovery} if discovery is not None else {}),
         )
     except (APIConnectionError, APIStatusError) as error:
         diagnostics.memory_result(reason="incomplete")
@@ -283,7 +286,7 @@ def present(turn, root, book, session):
         return turn if pause else None
 
     # 完整送达后再提交附加信息，避免根据未说出口的内容改变记忆和心情。
-    if turn.suggestions is None:  # 模型输出截断，只保留读到的文字。
+    if turn.suggestions is None:  # 截断回复或公开见闻只保留对话，不提取个人记忆。
         return None
     # 完整显示并保存才算一次交流。只传已有的数值，不复制原话、主题或用户信息。
     affinity = 50

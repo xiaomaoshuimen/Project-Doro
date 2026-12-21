@@ -3,6 +3,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import timedelta
+from decimal import Decimal
 from threading import RLock
 
 from character import expression, needs, personality, reflection
@@ -64,6 +65,35 @@ def _read(root):
             or type(attempt.get("reserved")) not in (float, int) or not 0 <= attempt["reserved"] <= 10):
         raise ValueError("思考次数或预算异常")
     return state
+
+
+def remaining_exploration(root, now, rules):
+    """只读取余额。发请求前仍需持锁预留，期间其他任务可能用掉预算。"""
+    with LOCK:
+        prior = _read(root)["attempt"]
+        count, reserved = 0, 0
+        if prior and parse_time(prior["at"]).date() >= now.date():
+            count, reserved = prior["count"], prior["reserved"]
+        return (rules["daily_limit"] - count,
+                Decimal(str(rules["daily_budget"])) - Decimal(str(reserved)))
+
+
+def reserve_exploration(root, now, rules, cost):
+    """浏览与自主思考共用次数和预算，绝不把网页内容放进想法文件。"""
+    with LOCK:
+        state = _read(root)
+        prior = state["attempt"]
+        if prior and parse_time(prior["at"]) > now:
+            return False
+        if not prior or parse_time(prior["at"]).date() != now.date():
+            prior = dict(count=0, paid=0, reserved=0)
+        total = Decimal(str(prior["reserved"])) + cost
+        if prior["count"] >= rules["daily_limit"] or total > Decimal(str(rules["daily_budget"])):
+            return False
+        state["attempt"] = dict(at=now.isoformat(), count=prior["count"] + 1,
+                                paid=prior["paid"] + 1, reserved=float(total))
+        save(root, state)
+        return True
 
 
 def save(root, state):

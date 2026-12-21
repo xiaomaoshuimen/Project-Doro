@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, 
                                QStackedLayout, QVBoxLayout, QWidget)
 
 from ui.calendar_view import CalendarView
+from ui.explore_view import ExploreView
 from ui.chat_widgets import Bubble, MessageEditor, button, icon, message_scroll
 from ui.chat_menu import ChatMenu
 from ui.info_pages import (DecisionView, DetailsView, HistoryView, IntentionsView, MemoryView, NeedsView,
@@ -75,6 +76,7 @@ class ChatPanel(QWidget):
     profile_requested = Signal()
     diagnostics_requested = Signal()
     settings_requested = Signal()
+    explore_requested = Signal()
 
     def __init__(self, sprite, crop):
         super().__init__(None, FLAGS)
@@ -101,7 +103,7 @@ class ChatPanel(QWidget):
         self.stats_view = StatsView(self)
         self.sessions_view = SessionsView(self)
         self.calendar_view = CalendarView(self)
-        self.info_pages = {"history": self.history_view, "memory": self.memory_view,
+        self.info_pages = {"explore": ExploreView(self), "history": self.history_view, "memory": self.memory_view,
                            "needs": self.needs_view, "decisions": self.decisions_view,
                            "intentions": self.intentions_view, "stats": self.stats_view,
                            "sessions": self.sessions_view, "calendar": self.calendar_view}
