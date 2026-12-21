@@ -41,6 +41,10 @@ class Moment:
     noticed: bool = False
     shown_at: float = 0
 
+    def active_at(self, now):
+        # 与定时器使用同一截止点，避免浮点减法让恰好到期的气泡多留一轮。
+        return self.born <= now < self.born + self.ttl
+
     @property
     def unfinished(self):
         return bool(self.draft and self.draft.hints.idea and not self.opened
@@ -82,11 +86,11 @@ class BubbleFlow:
     def prune(self):
         now = self.clock()
         for item in tuple(self.recent):
-            if not 0 <= now - item.born < item.ttl:
+            if not item.active_at(now):
                 if not item.noticed:
                     self._observe(item, "ignored")
                 self.recent.remove(item)
-        if self.waiting and not 0 <= now - self.waiting.born < self.waiting.ttl:
+        if self.waiting and not self.waiting.active_at(now):
             self.waiting = None
         if self.recent:
             self._schedule_expiry()

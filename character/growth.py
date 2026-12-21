@@ -94,8 +94,9 @@ def assess(data, text, now, history=()):
 
 def learn(root, data, history, now, reaction):
     """同一轮只算一次。兴趣只看 Doro 本轮的直接情绪，不循环累加上次心情。"""
-    text = confirmed_text(history[-1]["content"])
-    if not data or PRIVATE.search(text) or SKIP.search(text) or lifecycle.signal(text) in ("暂停", "结束"):
+    original = history[-1]["content"]
+    text = confirmed_text(original)
+    if not data or PRIVATE.search(original) or SKIP.search(original) or lifecycle.signal(text) in ("暂停", "结束"):
         return
     graph = data["topics"]
     names = topics.detect(graph, text)

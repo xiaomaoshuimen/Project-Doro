@@ -166,8 +166,8 @@ def can_follow(turn, now, profile=None):
         return False
     topic = read_turn(turn)
     if (not topic.when or topic.kind == "玩笑" or is_greeting(topic.text)
-            or signal(topic.text) != "活跃" or PRIVATE.search(topic.text)
-            or topics.NO_TRACK.search(topic.text)):
+            or signal(topic.text) != "活跃" or PRIVATE.search(turn["user"])
+            or topics.NO_TRACK.search(turn["user"])):
         return False
     if re.fullmatch(r"(?:嗯+|好|对|是的|行|知道了|哈哈+|哦+|谢谢)[呀啊啦呢吧的。！!？?]*", topic.text):
         return False

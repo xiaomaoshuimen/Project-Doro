@@ -5,7 +5,7 @@ from datetime import date
 
 from memory import topics
 from memory.extraction import PRIVATE, blocked, eligible_parts, local_kind
-from memory.facts import fact_state, past_statement
+from memory.facts import past_statement, preference_states
 
 LIMIT = 32
 LIFETIME = 30
@@ -102,8 +102,7 @@ def known(data):
     for item in data["items"]:
         if item.get("ended"):
             continue
-        state = fact_state(item["text"])
-        if (state and state[0].startswith("喜好:")) or item["source"] == "手动":
+        if preference_states(item["text"]) or item["source"] == "手动":
             result.update(labels(item["text"]))
     return result
 

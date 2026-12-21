@@ -308,7 +308,7 @@ def present(turn, root, book, session):
     needs.record(root, replied_at, "聊天", affinity=affinity, new_idea=created, satisfaction=satisfaction,
                  tendency=turn.plan.tendency if turn.plan else 0)
     if (turn.memory and turn.memory["mode"] == "自动" and turn.topic.state == "活跃"
-            and not PRIVATE.search(text) and not growth.SKIP.search(text)):
+            and not PRIVATE.search(message) and not growth.SKIP.search(message)):
         decisions.complete(root, replied_at, "聊天", satisfaction=satisfaction,
                            important=turn.importance >= 80, idea=created,
                            curious=bool(turn.reaction and turn.reaction.changes.get("好奇", 0) > 0))

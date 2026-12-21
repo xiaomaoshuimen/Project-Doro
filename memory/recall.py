@@ -4,7 +4,7 @@ import re
 from datetime import date
 
 from memory import topics
-from memory.facts import fact_state
+from memory.facts import fact_states
 from memory.extraction import eligible_parts
 from memory.long_term import importance, normalized, profile_key
 from time_system.network_clock import beijing_now
@@ -51,9 +51,7 @@ def assertions(text):
     """只临时屏蔽与本轮明确表述矛盾的背景，不在提交聊天前改动任何记忆。"""
     result = {}
     for part in eligible_parts(text):
-        state = fact_state(part)
-        if state:
-            result[state[0]] = state[1]
+        result.update(fact_states(part))
     return result
 
 
@@ -112,25 +110,29 @@ def recall(items, query, *, today=None):
         old = bool(item.get("ended"))
         if old and not past:
             continue
-        state = fact_state(text)
-        if state and state[0] in current and current[state[0]] != state[1]:
+        states = fact_states(text)
+        if any(current[k] != states[k] for k in states.keys() & current.keys()):
             continue
         key = profile_key(text)
         matches = len(keywords & terms(text))
         if key and key in query:
             matches += 4
+        if key == "年龄" and re.search(r"几岁|多大|多少岁", query):
+            matches += 4
+        if "颜色" in query and any(k.startswith("喜好:") and k.endswith("色") for k in states):
+            matches += 2
         if sports and SPORTS.intersection(topics.detect({}, text)):
             matches += 2
-        if state and ":" in state[0] and state[0].split(":", 1)[1] in query.casefold():
+        if any(":" in k and k.split(":", 1)[1] in query.casefold() for k in states):
             matches += 2  # 包括“猫”等无法组成双字词的主题。
         related = bool(matches)
-        general = overview or (preferences and "喜欢" in text)
+        general = overview or (preferences and ("喜欢" in text or any(k.startswith("喜好:") for k in states)))
         if not (related or general or key == "名字" or (old and changes)):
             continue
         power = strength(item, today)
         if power < 0.12 and not (related or review):
             continue
-        group = state[0] if state else None
+        group = next(iter(states)) if len(states) == 1 else None
         score = 3 * matches + power + (1.5 if key == "名字" else 0)
         ranked.append((score, item["id"], group, item))
 
@@ -150,9 +152,10 @@ def recall(items, query, *, today=None):
             for item in items:
                 if item["id"] in selected_ids or item.get("ended"):
                     continue
-                state = fact_state(item["text"])
-                if state and state[0] in groups and current.get(state[0], state[1]) == state[1]:
-                    ranked.append((1.0, item["id"], state[0], item))
+                states = fact_states(item["text"])
+                group = next((k for k in states if k in groups), None)
+                if group and all(current.get(k, v) == v for k, v in states.items()):
+                    ranked.append((1.0, item["id"], group, item))
 
     ordered = sorted(ranked, reverse=True)
     if past:

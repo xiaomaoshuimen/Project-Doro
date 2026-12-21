@@ -2,6 +2,7 @@
 import json
 import re
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date
 
 from character.emotions import BASELINE
@@ -10,13 +11,18 @@ from core.interaction import say
 from memory.chat_commands import confirm_delete
 from memory.conversations import get_last_message, load_book
 from memory import impressions
-from memory.extraction import PRIVATE, blocked, eligible_parts, identity_key, local_kind, match_quote
-from memory.facts import fact_state, past_statement, trim_tone
+from memory.extraction import PRIVATE, blocked, eligible_parts, identity_key, local_kind, match_quote, model_parts
+from memory.facts import fact_states, past_statement, trim_tone
 from time_system.network_clock import beijing_now
 from services import diagnostics, history_store
 from services.storage import save_json
 
 KINDS = ("基础", "事件", "情感", "共同")
+# 部分模型直接给出类别说明。只映射已知同义词，落盘沿用原有四类。
+_KIND_ALIASES = {
+    "自述资料": "基础", "个人资料": "基础", "偏好": "基础", "观点": "基础",
+    "经历": "事件", "成长": "事件", "感受": "情感", "约定": "共同", "共同经历": "共同",
+}
 MODES = {"开启自动记忆": "自动", "关闭自动记忆": "手动", "暂停记忆": "暂停"}
 HELP = f"""{NAME}：可以这样管理长期记忆
   记住 我喜欢看海    或在聊天后输入「记住这件事」
@@ -104,13 +110,13 @@ def mark_previous(items):
         if past_statement(item["text"]):
             item["ended"] = item["date"]
             continue
-        state = fact_state(item["text"])
-        if state:
-            key, value = state
-            newer, since = latest.get(key, (value, None))
-            if newer != value and item["source"] == "自动":
-                item["ended"] = since
-            latest[key] = value, item["date"]
+        states = fact_states(item["text"])
+        for key, value in states.items():
+            if key in latest and latest[key][0] != value and item["source"] == "自动":
+                item["ended"] = latest[key][1]
+                break
+        else:
+            latest.update({key: (value, item["date"]) for key, value in states.items()})
 
 
 def profile_key(text):
@@ -118,9 +124,9 @@ def profile_key(text):
     key = identity_key(text)
     if key:
         return key
-    state = fact_state(text)
-    if state and state[0] == "颜色":
-        return "颜色"
+    for name in fact_states(text):
+        if name in ("年龄", "颜色"):
+            return name
     return None
 
 
@@ -147,14 +153,14 @@ def remember(data, text, start, kind="手记", number=None, *, attention=50, emo
     # 改正以前的记录仍然是改历史。手动修正文字时不保留被替换的原文和旧统计。
     ended = (target or {}).get("ended") or (today if past_statement(text) else None)
     key = profile_key(text)
-    state = fact_state(text)
+    states = fact_states(text)
     previous = []
     for item in data["items"]:
         if number == item["id"] or bool(ended) != bool(item.get("ended")):
             continue
-        old_state = fact_state(item["text"])
+        old_states = fact_states(item["text"])
         identical = normalized(item["text"]) == normalized(text)
-        if identical or (state and state == old_state and not manual):
+        if identical or (states and states == old_states and not manual):
             if number is not None:
                 return False, "这条内容与另一条记忆重复，未修改。"
             if item["source"] == "手动":
@@ -173,14 +179,16 @@ def remember(data, text, start, kind="手记", number=None, *, attention=50, emo
             if not manual and item["source"] == "手动":
                 return False, ""  # 手动指定的资料优先。
             target = item
-        elif state and old_state and state[0] == old_state[0]:
+        elif states and (states == old_states or any(
+                states[k] != old_states[k] for k in states.keys() & old_states.keys())):
             if number is not None:
                 return False, "这项资料已存在，请先查看记忆，找到原来的内容再修改。"
             if not manual and item["source"] == "手动":
                 return False, ""
-            if state == old_state:
+            if states == old_states:
                 target = item
             else:
+                # 并列原话里有一项反转时，整句转入历史，绝不拆写出用户没说过的句子。
                 previous.append(item)
 
     if manual and (number is not None or target or previous):
@@ -386,60 +394,116 @@ def handle_command(path, message, history, start=None):
 
 
 def _parts(message):
-    # 先检查完整的一轮，再看连发中的最后一次更正，避免更正吞掉「别记」。
+    # 先检查整轮授权，再取最后更正。寒暄、猜谜和封存的话题不向模型征求记忆。
     from core.turns import confirmed_text
-    return [] if blocked(message) else eligible_parts(confirmed_text(message))
+    from memory.lifecycle import is_greeting, playful, signal
+    if blocked(message) or is_greeting(message) or playful(message):
+        return []
+    text = confirmed_text(message)
+    return [] if signal(text) == "封存" else model_parts(text)
 
 
 def can_extract(message):
     return bool(_parts(message))
 
 
-def _model_fact(part):
-    """补充规则难以枚举的个人经历。模型不能把日常行为变成喜好。"""
-    if not part.startswith(("我", "以前我", "小时候我", "从前我", "过去我")):
-        return False
-    if re.search(r"请你|帮我|你觉得|猜错了|记错了|误会了|开玩笑|没说过|我想问|我觉得你|^我(?:的)?(?:同事|家人|朋友|同学|亲戚|邻居|室友|妈妈|爸爸)", part):
-        return False
-    if past_statement(part) or impressions.MILESTONE.search(part):
-        return True
-    # 日常感受、计划、口头猜测和不完整偏好先不当成长期事实。
-    if impressions.observation(part) or re.search(r"今天|这次|刚才|打算|想去|喜欢|讨厌|^我叫|生日|[<>{}]", part):
-        return False
-    return bool(re.search(r"以前|一直|常常|习惯|每年|每周|从小|长大|搬到|考上|参加|去年|开始|约定|一起|认识|梦想|害怕|在意|难忘|重要|成为|养了|决定|学了|写了|做了|做出|成功|实现", part))
+@dataclass(frozen=True)
+class _Choice:
+    index: int
+    text: str
+    kind: str
+    value: int = 3
+    suggested: bool = False
 
 
-def _candidates(parts, suggestions):
-    """合并本地识别和模型摘录。同一个事实只记一次，冲突按用户的语序取最后一句。"""
-    local = {part: kind for part in parts if (kind := local_kind(part))}
-    proposed = {}
-    for suggestion in suggestions[:2]:
-        if not isinstance(suggestion, dict) or suggestion.get("kind") not in KINDS + ("线索",):
+def _proposals(parts, suggestions):
+    """模型只决定取舍和重要性。所有文字都重新从本轮原话中取，拒绝多余字段与矛盾标签。"""
+    choices = {}
+    for hint in suggestions[:2]:
+        if not isinstance(hint, dict) or hint.keys() - {"text", "kind", "importance"}:
             continue
-        part = match_quote(parts, suggestion.get("text"))
-        if part:
-            proposed[part] = suggestion["kind"]
+        kind = hint.get("kind")
+        if not isinstance(kind, str):
+            continue
+        kind = _KIND_ALIASES.get(kind, kind)
+        value = hint.get("importance", 3)
+        if kind not in KINDS + ("线索", "不记") or type(value) is not int or not 1 <= value <= 5:
+            continue
+        part = match_quote(parts, hint.get("text"))
+        if not part:
+            continue
+        if value == 1 and kind != "不记":
+            kind = "线索"
+        if part in choices and choices[part][0] != kind:
+            kind = "不记"
+        choices[part] = kind, value
+    return choices
+
+
+def _weak_signal(part, observation):
+    """拦住明显的短暂状态和偶然活动。无需用关键词证明一段经历值得被记住。"""
+    if re.fullmatch(r"(?:(?:今天|昨天)?又?下雨了?[，,]\s*)?我?(?:今天|这次|刚刚|现在|刚才)?我?"
+                    r"(?:心情)?(?:有点|很|好|挺|太|非常|特别)?"
+                    r"(?:好|不好|累|困|饿|烦|开心|难过|不开心|高兴|紧张|无聊|生气|想睡觉)了?", trim_tone(part)):
+        return True
+    if re.search(r"碰巧|恰好|刚好|只是为了|被迫|临时需要", part) and not impressions.MILESTONE.search(part):
+        return True
+    if not observation:
+        return False
+    # 已知兴趣的短暂感受、日常活动保留在有过期时间的线索里。
+    return bool(re.search(r"(?:开心|放松|舒服|快乐|治愈|惬意|幸福|好烦|好累)了?$", trim_tone(part))
+                or re.fullmatch(r"我?(?:今天|昨天|刚才|刚刚|最近)?我?又?(?:下(?:了|起了?)?雨|"
+                                r"(?:去|在|正|正在|刚去|刚)?(?:听|看|打|玩|练|跑|踢|读)[\w]{1,6})了?", trim_tone(part)))
+
+
+def _candidates(parts, suggestions, message):
+    """模型优先，漏标时只补明确资料。一个分句最多使用一次，保留用户表达顺序。"""
+    from core.turns import confirmed_text
+    eligible = set(eligible_parts(confirmed_text(message))).intersection(parts)
+    local = {part: kind for part in eligible if (kind := local_kind(part))}
+    proposed = _proposals(parts, suggestions)
+    stats = dict(local=len(local), model=len(proposed), duplicates=len(local.keys() & proposed.keys()))
+
+    # 合并摘录可能包含多条独立事实。完整可拆的按分句核对，否则只用整句，避免重复写入。
+    covered = set()
+    for quote, decision in list(proposed.items()):
+        split = [p.strip() for p in re.split("[，,]", quote)]
+        if len(split) < 2:
+            continue
+        if all(p in local for p in split) or any(profile_key(p) for p in split if p in local):
+            del proposed[quote]
+            for part in split:
+                if part in local and (part not in proposed or decision[0] in ("不记", "线索")):
+                    proposed[part] = decision
+        else:
+            if any(proposed.get(p, (None,))[0] in ("不记", "线索") for p in split):
+                del proposed[quote]
+                continue
+            covered.update(p for p in split if p in parts)
     facts = {}
     clues = []
     for index, part in enumerate(parts):
-        kind = local.get(part)
-        if not kind and proposed.get(part) in KINDS and _model_fact(part):
-            kind = proposed[part]
-        if kind:
-            state = fact_state(part)
-            key = (state[0] if state else profile_key(part)) or ("原话", normalized(trim_tone(part)))
-            facts[key] = (index, part, kind)
-        elif impressions.observation(part):
-            clues.append(part)
-    # 明确事实优先于补充经历。一轮最多两条，最终仍按说话顺序落盘。
-    ranked = sorted(facts.values(), key=lambda row: (row[1] not in local, row[0]))
-    stats = dict(local=len(local), model=len(proposed), duplicates=len(local.keys() & proposed.keys()))
-    return sorted(ranked[:2]), clues[:2], stats
+        if part in covered:
+            continue
+        kind, value = proposed.get(part, (local.get(part), 3))
+        if kind == "不记":
+            continue
+        observation = impressions.observation(part) if part in eligible and part not in local else None
+        if kind not in KINDS or (part not in local and _weak_signal(part, observation)):
+            if observation and part not in clues:
+                clues.append(part)
+            continue
+        states = fact_states(part)
+        key = tuple(sorted(states)) or profile_key(part) or ("原话", normalized(trim_tone(part)))
+        facts[key] = _Choice(index, part, kind, value, part in proposed)
+
+    ranked = sorted(facts.values(), key=lambda c: (not c.suggested, -c.value, c.index))
+    return sorted(ranked[:2], key=lambda c: c.index), clues[:2], stats
 
 
 def save_suggestions(path, data, message, suggestions, start, *, attention=50, changes=None,
                      today=None, book=None, checked=None):
-    """只处理已经送达的本轮原话，永远不依赖模型返回记忆标签才能保存明确事实。"""
+    """只处理完整送达的本轮原话。模型漏标时，本地仍可保存明确事实。"""
     if not data or data["mode"] != "自动":
         return diagnostics.memory_result(reason="disabled" if data else "unavailable")
     if not isinstance(suggestions, list):
@@ -455,9 +519,9 @@ def save_suggestions(path, data, message, suggestions, start, *, attention=50, c
             or latest["items"][:len(data["items"])] != data["items"]
             or latest.get("clues") != data.get("clues")):
         return diagnostics.memory_result(reason="unavailable" if latest is None else "changed")
-    candidates, clues, stats = _candidates(parts, suggestions)
+    candidates, clues, stats = _candidates(parts, suggestions, message)
     emotion = None
-    if len(candidates) == 1 and changes and normalized(candidates[0][1]) == normalized(message):
+    if len(candidates) == 1 and changes and normalized(candidates[0].text) == normalized(message):
         peak = max(changes.values())
         strongest = [key for key, value in changes.items() if value == peak and value >= 5]
         if len(strongest) == 1:
@@ -465,13 +529,25 @@ def save_suggestions(path, data, message, suggestions, start, *, attention=50, c
     today = today or beijing_now().date().isoformat()
     updated = deepcopy(latest)
     count = 0
-    for _, text, kind in candidates:
-        ok, _ = remember(updated, text, max(start, latest["start"]), kind,
-                         attention=attention, emotion=emotion, today=today)
+    for choice in candidates:
+        # 模型评分只能有限调整已有权重。提及次数、时间衰减、手动优先级仍由本机控制。
+        weight = max(0, min(100, attention + 15 * (choice.value - 3)))
+        ok, _ = remember(updated, choice.text, max(start, latest["start"]), choice.kind,
+                         attention=weight, emotion=emotion, today=today)
         count += int(ok)
     stats["candidates"] = impressions.update(book, updated, message, clues, today, checked=checked)
     if updated == latest:
-        return diagnostics.memory_result(**stats, reason="unchanged" if candidates else "no_match")
+        if candidates:
+            reason = "unchanged"
+        elif not parts:
+            reason = "filtered"
+        elif suggestions and not stats["model"]:
+            reason = "unverified"
+        elif stats["model"]:
+            reason = "transient"
+        else:
+            reason = "no_match"
+        return diagnostics.memory_result(**stats, reason=reason)
     if not save_memory(path, updated):
         return diagnostics.memory_result(**dict(stats, candidates=0), reason="failed")
     diagnostics.memory_result(**stats, saved=count)

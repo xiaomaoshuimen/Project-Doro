@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from itertools import combinations
 
-from memory.extraction import PRIVATE
+from memory.extraction import NO_TRACK, PRIVATE
 
 
 # 左边是唯一允许写入文件的话题名。右边的关键词只用于本地匹配。
@@ -28,7 +28,6 @@ KEYWORDS = {
 IMPORTANT = {"考试", "毕业", "面试", "论文"}
 AVOID = re.compile(r"(?:别|不想|不要|不愿|不许|不准|不再|不用)(?:再|继续|和我|跟我|主动|跟你)*"
                    r"(?:提|说|聊|谈|讨论|问我)|不聊|不谈|换个话题")
-NO_TRACK = re.compile(r"(?:别|不要|不用|不许|不准|不想被)(?:保存|记|存)|不记录")
 # ai 不能匹配 mail，Python 可以匹配「学Python」。
 PATTERNS = {
     name: re.compile("|".join(r"(?<![a-z])" + w + r"(?![a-z])" if w.isascii() else w
