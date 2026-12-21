@@ -1,6 +1,7 @@
 """按实际经过的播放时间看视频。媒体只在本机读取，笔记通过校验后进入见闻。"""
 import math
 import time
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -8,7 +9,7 @@ from uuid import uuid4
 from decimal import Decimal
 
 from core import explore, video_vision as vision
-from services import video_sources, video_speech
+from services import platforms, video_sources, video_speech
 from time_system.network_clock import beijing_now
 
 _LIVE = {}  # 每份数据只允许一个活跃观看任务。暂停、播放速度、原文件路径都不落盘。
@@ -69,8 +70,10 @@ def context(root, row):
         data = {"来源": explore.SOURCES[row["source"]], "观看状态": status, "片长": stamp(watch["duration"]),
                 "已看片段": [{"看到": stamp(n["end"]), "内容": n["summary"], "有语音转写": n["speech"]}
                           for n in notes], "感受": row["opinion"], "未发布的草稿": row["comment"]}
-        if watch["complete"]:
-            data["标题"] = row["title"]
+        if platforms.supports(row["source"], "attach"):
+            data["片源"] = "朋友确认关联的本地片段，进度仅代表所提供的文件"
+        if watch["complete"] and platforms.title(row):
+            data["标题"] = platforms.title(row)
         if notes and not watch["complete"]:
             data["还好奇"] = notes[-1]["question"]
         return data
@@ -78,6 +81,14 @@ def context(root, row):
 
 def valid_watch(watch):
     if not isinstance(watch, dict):
+        return False
+    if "at" in watch:
+        try:
+            if not datetime.fromisoformat(watch["at"]).tzinfo:
+                return False
+        except (TypeError, ValueError):
+            return False
+    if "automatic" in watch and type(watch["automatic"]) is not bool:
         return False
     parts, duration = watch.get("parts"), watch.get("duration")
     if (not isinstance(parts, list) or len(parts) > 2 or type(watch.get("complete")) is not bool
@@ -115,14 +126,15 @@ def _begin(root, source, duration, automatic, player):
     key = explore._id(source["url"])
     row = next((r for r in items if r["id"] == key), None)
     if row is None:
-        if automatic or source["source"] == "bili":
+        if automatic or platforms.supports(source["source"], "attach"):
             raise InterruptedError
         row = {k: source[k] for k in (*explore.FIELDS, "topic")}
         number = max((r["number"] for r in items if r["source"] == row["source"]
                       and r["at"][:10] == now.date().isoformat()), default=0) + 1
         row.update(id=key, at=now.isoformat(), when=now.strftime("%m/%d %H:%M"),
                    automatic=False, number=number)
-    player.row = dict(row, watch=dict(duration=duration, parts=[], complete=False),
+    watch = dict(duration=duration, parts=[], complete=False, at=now.isoformat(), automatic=automatic)
+    player.row = dict(row, watch=watch,
                       opinion="", comment="", rating=0)
     # 第一次生成可靠的笔记之前只驻留内存，失败或重看不覆盖已有记录。
     _LIVE[root] = player
@@ -141,8 +153,11 @@ def _save(root, player, result, end, count, speech, cancelled):
         if cancelled() or _LIVE.get(root) is not player:
             raise InterruptedError
         note = dict(end=end, frames=count, speech=speech, summary=result["summary"], question=result["question"])
-        watch = dict(duration=player.duration, parts=[*row["watch"]["parts"], note], complete=end == player.duration)
+        watch = dict(row["watch"], parts=[*row["watch"]["parts"], note], complete=end == player.duration)
         updated = dict(row, watch=watch, opinion=result["opinion"], rating=result["rating"], comment=result["comment"])
+        current_row = next((r for r in state["items"] if r["id"] == row["id"]), None)
+        if current_row and "edited_comment" in current_row:
+            updated["edited_comment"] = current_row["edited_comment"]
         items = [r for r in state["items"] if r["id"] != row["id"]]
         explore.change(root, items=[updated] + items[:explore.LIMIT-1])
         player.row = updated
@@ -246,12 +261,14 @@ def watch(root, client, player, *, path=None, row=None, automatic=False, disconn
         if cancelled():
             raise InterruptedError
         if path is not None:
-            if automatic or (row is not None and row.get("source") != "bili"):
+            if automatic or (row is not None and (
+                    not platforms.supports(row.get("source"), "attach")
+                    or not platforms.valid_url(row.get("source"), row.get("url")))):
                 raise ValueError
             return _watch(root, client, Path(path), row, False, player, cancelled)
         if row is None:
             row = choose_clip(root)
-        if row["source"] != "clip" or not video_sources.valid(row["url"]):
+        if not platforms.supports(row["source"], "replay") or not platforms.valid_url(row["source"], row["url"]):
             raise ValueError
         player.stage = "正在取公开短片"
         with TemporaryDirectory(dir=root, prefix=".clip-") as folder:

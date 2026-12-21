@@ -94,7 +94,9 @@ class HistoryPage(QWidget):
             QMessageBox.warning(self, "无法打开", "请检查保存目录是否可用。")
 
     def choose(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择聊天记录保存文件夹", str(self.target))
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择聊天记录保存文件夹", str(self.target),
+            options=QFileDialog.ShowDirsOnly | QFileDialog.DontUseNativeDialog)
         if folder:
             self.select(Path(folder))
 

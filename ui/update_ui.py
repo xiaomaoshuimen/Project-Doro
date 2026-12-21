@@ -91,9 +91,6 @@ class UpdateDialog(QDialog):
         self.action.setText(action)
         self.layout().activate()
         self.adjustSize()
-        frame = self.frameGeometry()
-        frame.moveCenter(self.pet.screen().availableGeometry().center())
-        self.move(frame.topLeft())
 
     def reject(self):
         if not self.pet.updater.installing:

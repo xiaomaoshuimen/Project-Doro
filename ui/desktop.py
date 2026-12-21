@@ -8,9 +8,10 @@ from contextlib import closing
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, QSize, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QMovie, QPainter, QPen
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QStyle, QSystemTrayIcon, QWidget
 
 from ui.dialogue import OperationReplies
+from ui.dialog_position import DialogPlacement
 from ui import looks
 from ui.chat_widgets import icon as chat_icon
 from ui.bubble_flow import BubbleFlow
@@ -105,6 +106,46 @@ def read_settings(path, *, current=None):
     return options
 
 
+class PetMenu(QMenu):
+    """调整大小会移动菜单，鼠标经过时只高亮，点击或键盘展开后才让位。"""
+    size_menu = None
+    hovering_size = False
+
+    def near_pet(self):
+        pet = self.parentWidget()
+        screen = QGuiApplication.screenAt(self.pet_click) or pet.screen()
+        panel = pet.panel.frameGeometry() if pet.panel.isVisible() else None
+        return menu_position(pet.frameGeometry(), self.sizeHint(), screen.availableGeometry(),
+                             self.pet_click, panel)
+
+    def restore_position(self):
+        # 调整已保存或撤销，按此刻的大小重新贴近桌宠。
+        if self.isVisible():
+            self.move(self.near_pet())
+
+    def mouseMoveEvent(self, event):
+        size = self.size_menu
+        hover = (size is not None and not size.isVisible()
+                 and self.actionAt(event.position().toPoint()) is size.menuAction())
+        if hover != self.hovering_size:
+            self.hovering_size = hover
+            self.update()
+        if hover:
+            self.setActiveAction(None)
+            return
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.hovering_size = False
+        self.update()
+        super().leaveEvent(event)
+
+    def initStyleOption(self, option, action):
+        super().initStyleOption(option, action)
+        if self.hovering_size and self.activeAction() is None and action is self.size_menu.menuAction():
+            option.state |= QStyle.State_Selected
+
+
 class SideMenu(QMenu):
     """子菜单紧贴主菜单，给鼠标留出连续的移动路径。"""
 
@@ -116,12 +157,24 @@ class SideMenu(QMenu):
             return
         area = menu.screen().availableGeometry()
         frame = menu.frameGeometry()
-        row = menu.actionGeometry(self.menuAction()).translated(menu.mapToGlobal(QPoint()))
-        obstacles = [pet.frameGeometry()]
-        if pet.panel.isVisible():
-            obstacles.append(pet.panel.frameGeometry())
-        obstacles.append(pet.size_preview_bounds(area))
+        row = menu.actionGeometry(self.menuAction())
+        body = pet.frameGeometry()
+        obstacles = [body]
+        panel = pet.panel.frameGeometry() if pet.panel.isVisible() else None
+        if panel is not None:
+            obstacles.append(panel)
+        if self is menu.size_menu and area.intersects(body):
+            preview = pet.size_preview_bounds(area)
+            obstacles.append(preview)
+            # 只在展开滑块时让一次位置，拖动期间不追着预览移动。
+            current = side_position(frame, row.translated(frame.topLeft()), self.size(), area, obstacles)
+            if frame.intersects(preview) or any(current.intersects(r) for r in [frame, *obstacles]):
+                target = menu_position(body, frame.size(), area, frame.center(),
+                                       panel, preview, (row, self.size()))
+                menu.move(target)
+                frame = menu.frameGeometry()
 
+        row = row.translated(menu.mapToGlobal(QPoint()))
         self.move(side_position(frame, row, self.size(), area, obstacles).topLeft())
 
 
@@ -149,6 +202,7 @@ class Pet(QWidget):
         self.drag_origin = None
         self.dragged = False
         self.panel = ChatPanel(*self.portrait())
+        self.dialogs = DialogPlacement(self)
         self.panel.menu.pet_bounds = self.frameGeometry
         load_background(self.panel, settings.parent)
         self.tray = None
@@ -765,7 +819,7 @@ class Pet(QWidget):
         show_profile(self.panel, self.panel.face.pixmap())
 
     def make_menu(self):
-        menu = QMenu(self)
+        menu = PetMenu(self)
         menu.setStyleSheet(MENU_STYLE)
         if self.intro is not None:
             menu.addAction("继续初次设置", self.show_panel)
@@ -818,14 +872,9 @@ class Pet(QWidget):
             menu.deleteLater()
             return
         menu.ensurePolished()
-        click = event.globalPos()
-        screen = QGuiApplication.screenAt(click) or self.screen()
-        panel = self.panel.frameGeometry() if self.panel.isVisible() else None
-        area = screen.availableGeometry()
-        side = menu.actionGeometry(menu.size_menu.menuAction()), menu.size_menu.sizeHint()
-        pos = menu_position(self.frameGeometry(), menu.sizeHint(), area, click, panel,
-                            self.size_preview_bounds(area), side)
-        menu.exec(pos)
+        menu.pet_click = event.globalPos()
+        menu.size_menu.aboutToHide.connect(menu.restore_position)
+        menu.exec(menu.near_pet())
         menu.deleteLater()
 
     def install_tray(self):
@@ -856,6 +905,7 @@ class Pet(QWidget):
         QApplication.quit()
 
     def shutdown(self):
+        self.dialogs.stop()
         self.explorer.stop()
         self.updater.stop()
         if self.intro is not None:

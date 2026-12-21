@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from character import thoughts
 from core import explore, model, video, video_vision as vision
 from services import billing, config, pricing, public_feed, storage, video_media, video_sources, video_speech
+from services import douyin
 from tests.test_explore import opinion, video as bili
 from tests.test_memory import response
 from tests.test_video_media import make_clip
@@ -147,6 +148,46 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(updated["id"], row["id"])
         self.assertEqual(self.chat(question)["观看状态"], "已看完")
         self.assertNotIn("简介", self.chat(question))
+
+    def test_douyin_requires_a_file_and_keeps_only_confirmed_clip_evidence(self):
+        source = douyin.parse("https://v.douyin.com/Xyz123/")
+        row, _ = explore.add_douyin(self.root, self.client, source)
+        question = explore.question(row)
+        with self.assertRaises(ValueError):
+            video.watch(self.root, self.client, self.player, row=row)
+        self.watch(row=row)
+        self.download.assert_not_called()
+        self.assertNotIn("Xyz123", str(self.create.call_args))
+        context = self.chat(question)
+        self.assertEqual(context["观看状态"], "已看完")
+        self.assertIn("本地片段", context["片源"])
+        self.assertNotIn("标题", context)
+        saved, = explore.load(self.root)["items"]
+        self.assertEqual(explore.add_douyin(self.root, self.client, source)[0], saved)
+        self.assertEqual(row["id"], saved["id"])
+
+    def test_later_viewing_keeps_reference_and_draft_with_new_watch_time(self):
+        self.create.return_value = opinion()
+        with patch.object(public_feed, "fetch_items", return_value=([bili(1)], [])):
+            row, _ = explore.browse(self.root, self.client, "all", automatic=True)
+        self.assertTrue(row["automatic"])
+        question = explore.question(row)
+        self.today = self.today.replace(day=3)
+        def edit_during_playback(**kwargs):
+            self.assertTrue(explore.save_draft(self.root, row["id"], "晚点再写"))
+            return note()
+        self.create.side_effect = edit_during_playback
+        with patch.object(clock, "now", return_value=self.today):
+            self.watch(row=row)
+        result, = explore.load(self.root)["items"]
+        self.assertEqual(result["edited_comment"], "晚点再写")
+        self.assertFalse(explore._autonomous(result))
+        self.assertEqual(explore.question(result), question)
+        self.assertEqual(self.chat("今天在B站看了什么视频？")["观看状态"], "已看完")
+        self.assertNotIn("晚点再写", str(self.chat(question)))
+        del result["watch"]["at"], result["watch"]["automatic"]
+        explore.change(self.root, items=[result])
+        self.assertEqual(self.chat(question)["观看状态"], "已看完")
 
     def test_rewatch_hides_previous_ending_and_does_not_replace_it_on_failure(self):
         source = video.choose_clip(self.root)

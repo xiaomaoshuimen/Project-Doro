@@ -1,5 +1,5 @@
 """设置中心只负责导航、保存和取消。每一页都以桌宠为参数，独立管理自己的预览。"""
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
                                QPushButton, QVBoxLayout, QWidget)
@@ -140,6 +140,7 @@ class SettingsDialog(QDialog):
         super().__init__(pet)
         self.pet = pet
         self.page = None
+        self._chat_origin = None
         self.setWindowTitle(f"{NAME} · 设置")
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         self.setStyleSheet(STYLE)
@@ -193,27 +194,26 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.actions)
         self.go_home()
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        area = self.pet.screen().availableGeometry()
-        frame = self.frameGeometry()
-        frame.moveCenter(area.center())
-        self.move(frame.topLeft())
-        self.keep_visible()
+    def move_chat_aside(self, position):
+        # 页面切换和首次显示都可能重新计算布局，只记第一次让位前的位置。
+        if self._chat_origin is None:
+            self._chat_origin = self.pet.panel.pos()
+        self.pet.panel.move(position)
 
-    def keep_visible(self):
-        # 桌宠常在右下角。子页比首页高，要给保存按钮留出位置。
-        area = self.screen().availableGeometry()
-        frame = self.frameGeometry()
-        x = max(area.left(), min(frame.left(), area.right() + 1 - frame.width()))
-        y = max(area.top(), min(frame.top(), area.bottom() + 1 - frame.height()))
-        self.move(x, y)
+    def hideEvent(self, event):
+        if self._chat_origin is not None and not event.spontaneous():
+            origin, self._chat_origin = self._chat_origin, None
+            panel = self.pet.panel
+            area = self.pet.screen().availableGeometry()
+            if area.contains(QRect(origin, panel.frameSize())):
+                panel.move(origin)
+            else:
+                self.pet.place_panel(area)  # 显示器拔出或工作区缩小
+        super().hideEvent(event)
 
     def resize_page(self):
         self.layout().activate()
         self.adjustSize()
-        if self.isVisible():
-            self.keep_visible()
 
     def go_home(self):
         if self.page:

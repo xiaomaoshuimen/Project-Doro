@@ -1014,7 +1014,45 @@ class TestPet(unittest.TestCase):
                 self.assertFalse(shown[0].intersects(self.panel.frameGeometry()))
         self.model.assert_not_called()
 
-    def test_context_menu_leaves_space_for_largest_preview(self):
+    def test_right_click_at_66_percent_waits_for_resize_click(self):
+        self.pet.switch_look("doro_four")
+        self.pet.set_size(66, save=False)
+        self.pet.move_with_panel(self.pet.screen().availableGeometry().bottomRight())
+        body = self.pet.frameGeometry()
+        menu = self.pet.make_menu()
+        self.addCleanup(menu.close)
+        sub = menu.size_menu
+        center = self.pet.rect().center()
+        event = QContextMenuEvent(QContextMenuEvent.Mouse, center, self.pet.mapToGlobal(center))
+        with patch.object(self.pet, "size_preview_bounds", wraps=self.pet.size_preview_bounds) as preview:
+            with patch.object(self.pet, "make_menu", return_value=menu), \
+                    patch.object(menu, "exec", side_effect=menu.popup), patch.object(menu, "deleteLater"):
+                self.app.sendEvent(self.pet, event)
+            initial = menu.frameGeometry()
+            self.assertEqual(body.left() - initial.right() - 1, 8)
+            looks = next(a for a in menu.actions() if a.text() == "切换形象")
+            menu.setActiveAction(looks)
+            QTest.keyClick(menu, Qt.Key_Right)
+            self.wait(looks.menu().isVisible)
+            looks.menu().hide()
+            row = menu.actionGeometry(sub.menuAction()).center()
+            QTest.mouseMove(menu, row)
+            QTest.qWait(350)
+            self.assertFalse(sub.isVisible())
+            self.assertEqual(menu.frameGeometry(), initial)
+            preview.assert_not_called()
+            QTest.mouseClick(menu, Qt.LeftButton, pos=row)
+            self.wait(sub.isVisible)
+            preview.assert_called_once()
+            self.assertNotEqual(menu.pos(), initial.topLeft())
+            self.assertFalse(menu.frameGeometry().intersects(sub.frameGeometry()))
+            QTest.keyClick(sub, Qt.Key_Escape)
+            self.wait(lambda: not sub.isVisible())
+            self.assertTrue(menu.isVisible())
+            self.assertEqual(menu.frameGeometry(), initial)
+            menu.close()
+
+    def test_only_size_submenu_reserves_space_for_largest_preview(self):
         area = self.pet.screen().availableGeometry()
         for pos in (area.topLeft(), area.topRight(), area.center(), area.bottomLeft(), area.bottomRight()):
             self.pet.set_size(50, save=False)
@@ -1022,16 +1060,18 @@ class TestPet(unittest.TestCase):
             menu = self.pet.make_menu()
             menu.ensurePolished()
             sub = menu.size_menu
-            side = menu.actionGeometry(sub.menuAction()), sub.sizeHint()
             body = self.pet.frameGeometry()
-            menu.popup(pet.menu_position(body, menu.sizeHint(), area, body.center(),
-                                         preview=self.pet.size_preview_bounds(area), side=side))
+            menu.popup(pet.menu_position(body, menu.sizeHint(), area, body.center()))
+            self.assertTrue(menu.frameGeometry().intersects(body.adjusted(-9, -9, 9, 9)))
             menu.setActiveAction(sub.menuAction())
             QTest.keyClick(menu, Qt.Key_Right)
             self.wait(sub.isVisible)
+            positions = menu.pos(), sub.pos()
             slider = sub.actions()[0].defaultWidget().slider
             slider.setSliderDown(True)
             slider.setValue(150)
+            self.assertEqual((menu.pos(), sub.pos()), positions)
+            self.assertFalse(menu.frameGeometry().intersects(sub.frameGeometry()))
             for popup in (menu, sub):
                 self.assertTrue(area.contains(popup.frameGeometry()))
                 self.assertFalse(popup.frameGeometry().intersects(self.pet.frameGeometry()))

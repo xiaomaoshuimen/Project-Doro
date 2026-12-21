@@ -1,7 +1,7 @@
 """初次见面和设置里的模型连接。用户确认之前不发聊天请求。"""
 from threading import Thread
 
-from PySide6.QtCore import QObject, QPoint, Qt, Signal, Slot
+from PySide6.QtCore import QObject, Qt, Signal, Slot
 from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QVBoxLayout)
 
@@ -178,18 +178,6 @@ class IntroDialog(QDialog):
     def reposition(self):
         self.layout().activate()
         self.adjustSize()
-        area = self.pet.screen().availableGeometry()
-        if self.first_run:
-            pet = self.pet.frameGeometry()
-            x = pet.left() - self.width() - 6
-            if x < area.left():
-                x = pet.right() + 6
-            y = pet.bottom() - self.height()
-        else:
-            corner = self.parentWidget().frameGeometry().center() - self.rect().center()
-            x, y = corner.x(), corner.y()
-        self.move(QPoint(max(area.left(), min(x, area.right() - self.width() + 1)),
-                         max(area.top(), min(y, area.bottom() - self.height() + 1))))
 
     def showEvent(self, event):
         super().showEvent(event)

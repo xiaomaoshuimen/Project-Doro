@@ -201,7 +201,8 @@ class BackgroundPage(QWidget):
 
     def choose(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择聊天背景", "", "图片 (*.png *.jpg *.jpeg *.webp)")
+            self, "选择聊天背景", "", "图片 (*.png *.jpg *.jpeg *.webp)",
+            options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
         try:

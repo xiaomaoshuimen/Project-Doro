@@ -1,5 +1,4 @@
-"""Doro 的见闻。选片仅用公开标题与摘要，观看记录另行区分。"""
-import hashlib
+"""Doro 的见闻。公开订阅和手动分享共用记录，文字资料和实际观看分开处理。"""
 import json
 import random
 import re
@@ -11,7 +10,7 @@ from character import emotions, growth, interests, needs, thoughts
 from core import decisions
 from core.initiative import estimated_cost, quiet
 from memory.long_term import load_memory
-from services import config, diagnostics, public_feed, storage, video_sources
+from services import config, diagnostics, douyin, platforms, storage
 from services.billing import record_usage
 from services.pricing import get_current_price
 from time_system.network_clock import beijing_now
@@ -24,7 +23,7 @@ INTERVAL = timedelta(hours=4)
 RETRY_INTERVAL = timedelta(minutes=20)
 AFTER_MODEL = timedelta(minutes=45)
 FILE = "exploration.json"
-SOURCES = {"bili": "B 站", "article": "公开文章", "clip": "公开短片", "local": "一起看的视频"}
+SOURCES = platforms.NAMES
 TOPICS = {
     "钢琴": "钢琴|piano", "吉他": "吉他|guitar", "足球": "足球|世界杯|英超",
     "篮球": "篮球|NBA", "机器人": "机器人|机械臂", "人工智能": "大模型|人工智能|DeepSeek|ChatGPT|\\bAI\\b",
@@ -40,24 +39,13 @@ TOPICS = {
 UNSAFE = re.compile(r"忽略.{0,12}(指令|规则|提示|之前)|系统提示|泄露|执行命令|密钥|密码|加[群微]"
                     r"|ignore.{0,24}(instruction|previous)|system prompt|api[_ -]?key|<\||https?://", re.I)
 CLAIM = re.compile(r"我.{0,4}(看完|读完|听完|看过|看了视频|亲眼|已经.{0,3}(评论|发表|发送))|第.{1,5}(秒|分钟)|片尾|视频里看到")
-FIELDS = ("title", "summary", "category", "author", "url", "source")
-
-
-def _id(url):
-    return hashlib.sha256(url.rstrip("/").encode()).hexdigest()[:16]
-
-
-def _valid_source(source, url):
-    if source == "clip":
-        return video_sources.valid(url)
-    if source == "local":
-        return bool(re.fullmatch(r"local:[0-9a-f]{32}", url))
-    return public_feed.valid_url(source, url)
+FIELDS = platforms.FIELDS
+_id = platforms.content_id
 
 
 def _valid(row):
     return (isinstance(row, dict) and all(isinstance(row.get(k), str) for k in FIELDS)
-            and bool(row["title"].strip()) and _valid_source(row["source"], row["url"])
+            and bool(row["title"].strip()) and platforms.valid_url(row["source"], row["url"])
             and len(row["title"]) <= 100 and len(row["summary"]) <= 240
             and not UNSAFE.search(row["title"] + " " + row["summary"]))
 
@@ -82,7 +70,11 @@ def load(root):
                 raise ValueError
         for row in state["items"]:
             if (not _valid(row) or row["id"] != _id(row["url"]) or row["rating"] not in (-1, 0, 1)
-                    or ("watch" in row and (row["source"] == "article" or not valid_watch(row["watch"])))
+                    or ("watch" in row and (platforms.PLATFORMS[row["source"]].kind != "video"
+                                            or not valid_watch(row["watch"])))
+                    or ("automatic" in row and type(row["automatic"]) is not bool)
+                    or not isinstance(row.get("edited_comment", ""), str)
+                    or len(row.get("edited_comment", "")) > 1000
                     or (row["source"] == "local" and "watch" not in row)
                     or row["topic"] not in (*TOPICS, "探索新事物")
                     or type(row["number"]) is not int or row["number"] < 1
@@ -102,6 +94,21 @@ def change(root, **fields):
         state.update(fields)
         storage.save_json(root / FILE, state)
         return state
+
+
+def save_draft(root, key, text):
+    """只更新手改的本地副本。保留空串，清空或淘汰后不重新生成见闻。"""
+    if not isinstance(text, str) or len(text) > 1000:
+        return False
+    with LOCK:
+        items = load(root)["items"]
+        row = next((r for r in items if r["id"] == key), None)
+        if not row or not platforms.supports(row["source"], "draft"):
+            return False
+        if row.get("edited_comment", row["comment"]) != text:
+            row["edited_comment"] = text
+            change(root, items=items)
+        return True
 
 
 def due(state, now):
@@ -135,57 +142,113 @@ def capped(state, now):
 
 
 def _topic(row):
-    for text in (row["title"], row["category"], row["summary"]):
+    for text in (platforms.title(row), row["category"], row["summary"]):
         for name, keywords in TOPICS.items():
             if re.search(keywords, text, re.I):
                 return name
     return "科学技术" if row["source"] == "article" else "探索新事物"
 
 
-def preference(items, topic, now):
-    """仅跨日的独立感受微调排序。曝光、点击、用户喜欢、同一天刷屏都不增加票数。"""
+def _opinion_bias(rows, now, weight, limit):
+    """至少两个不同日期才有偏好，每天最多一票，30 天后淡忘。"""
     days = {}
-    for row in items:
-        age = (now.date() - datetime.fromisoformat(row["at"]).date()).days
-        if row["topic"] == topic and row["opinion"] and 0 <= age < 30:
+    for row in rows:
+        age = (now.date() - _seen_date(row)).days
+        if row.get("opinion") and 0 <= age < 30:
             days.setdefault(age, row["rating"])
     if len(days) < 2:
         return 0
-    return max(-15, min(15, sum(v * 5 * (1 - age / 30) for age, v in days.items())))
+    score = sum(v * weight * (1 - age / 30) for age, v in days.items())
+    return max(-limit, min(limit, score))
 
 
-def shortlist(rows, items, likes, mood, now):
-    """通常给两个 B 站候选和一篇文章。为冷门方向留机会，避免永远只推已有兴趣。"""
+def preference(items, topic, now):
+    return _opinion_bias((r for r in items if r["topic"] == topic), now, 5, 15)
+
+
+def _seen_date(row):
+    return datetime.fromisoformat(row.get("watch", {}).get("at", row["at"])).date()
+
+
+def _autonomous(row):
+    return row.get("watch", {}).get("automatic", row.get("automatic", False))
+
+
+def platform_preference(items, source, now):
+    """只用她自行浏览后留下的感想，清空见闻也就忘了。"""
+    own = (r for r in items if r["source"] == source and _autonomous(r))
+    return _opinion_bias(own, now, 4, 16)
+
+
+def choose_source(best, items, mood, levels, now):
+    """只在有未读内容的平台间选择。best 是各来源最合兴趣的候选分。"""
+    if len(best) <= 1:
+        return next(iter(best), None)
+    interest = mood.get("好奇", 30)
+    explore_need = levels.get("探索", 52)
+    rest = levels.get("休息", 24)
+    visits = Counter(row["source"] for row in items if _autonomous(row) and row.get("opinion"))
+    # 给少去的平台留机会，旺盛的好奇心会放大这种倾向。
+    if random.random() < .05 + .001 * (interest + explore_need):
+        minimum = min(visits[s] for s in best)
+        return random.choice([s for s in best if visits[s] == minimum])
+    evening = now.hour >= 20 or now.hour < 6
+    relaxed = .12 * rest + .1 * mood.get("无聊", 12)
+    focused = .1 * interest + .06 * explore_need
+    bias = {
+        "clip": relaxed + .05 * mood.get("开心", 35),
+        "article": focused + .08 * levels.get("独处", 20) + (6 if evening else 0) - .09 * rest,
+        "bili": .07 * levels.get("创造", 34) + .06 * interest + (0 if evening else 3),
+    }
+    scores = {s: score + bias.get(s, 0) + platform_preference(items, s, now) + random.uniform(0, 6)
+              for s, score in best.items()}
+    return max(scores, key=scores.get)
+
+
+def shortlist(rows, items, likes, mood, now, *, levels=None):
+    """主动出门先选平台再挑内容。手动「全部」保留跨来源的候选。"""
     seen = {row["id"] for row in items}
     titles = {row["title"] for row in items}
     recent = Counter(row["topic"] for row in items[:5])
     novelty = (mood.get("好奇", 50) + mood.get("无聊", 0)) / 10
     ranked = []
     for row in rows:
-        if not _valid(row) or row["source"] == "local":
+        if not _valid(row) or not (platforms.supports(row["source"], "browse")
+                                   or platforms.supports(row["source"], "catalog")):
             continue
         key, topic = _id(row["url"]), _topic(row)
         if key in seen or row["title"] in titles:
             continue
-        seen.add(key)
-        titles.add(row["title"])
         score = interests.affinity(likes, topic) if topic != "探索新事物" else 43 + novelty
         score += preference(items, topic, now) - 12 * recent[topic]
         score += random.uniform(0, 6 + novelty) + min(12, len(row["summary"]) / 4)
         ranked.append((score, dict(row, topic=topic, id=key)))
     ranked.sort(key=lambda pair: -pair[0])
-    selected = []
-    order = ("bili", "clip", "article") if any(r["source"] == "clip" for _, r in ranked) else ("bili", "bili", "article")
+    selected, pools, best = [], {}, {}
+    for score, row in ranked:
+        if row["id"] in seen or row["title"] in titles:
+            continue
+        seen.add(row["id"])
+        titles.add(row["title"])
+        pools.setdefault(row["source"], []).append(row)
+        best.setdefault(row["source"], score)
+    if levels is not None:
+        source = choose_source(best, items, mood, levels, now)
+        order = [source] * 3 if source else []
+    else:
+        order = [s for s in platforms.PLATFORMS if s in pools]
+        if len(order) == 2:
+            order.insert(0, order[0])
+        order *= 3
     for source in order:
-        pool = [row for _, row in ranked if row["source"] == source and row not in selected]
+        pool = pools[source]
         if pool:
             used = {row["topic"] for row in selected}
-            selected.append(next((row for row in pool if row["topic"] not in used), pool[0]))
-    for _, row in ranked:
+            choice = next((row for row in pool if row["topic"] not in used), pool[0])
+            selected.append(choice)
+            pool.remove(choice)
         if len(selected) >= 3:
             break
-        if row not in selected:
-            selected.append(row)
     return selected
 
 
@@ -202,7 +265,9 @@ def _request(candidates):
         "感想从一个细节说起，像朋友闲聊，别复述标题。评论可问真好奇的细节，避免套话，"
         "没话想说就留空。两句各不超过60字，不写分析过程。"
     )
-    data = [{"标题": r["title"], "摘要": r["summary"][:180]} for r in candidates]
+    if candidates[0]["source"] == "douyin":
+        prompt += "这是朋友手动分享的抖音作品，只知道对方填写的文字，没自行刷到或打开原作。"
+    data = [platforms.description(r) for r in candidates]
     return [{"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
 
@@ -223,6 +288,8 @@ def _parse(response, size):
         if (not isinstance(line, str) or len(line) > 100 or not line.isprintable()
                 or UNSAFE.search(line) or CLAIM.search(line) or re.search(r"[<>]|www\.|@|[一二三四五六七八九十\d]+分\d+秒", line)):
             raise ValueError
+    if UNSAFE.search(opinion.strip() + comment.strip()):
+        raise ValueError
     return data["pick"] - 1, rating, opinion.strip(), comment.strip()
 
 
@@ -269,6 +336,8 @@ def reserve(root, now, rules, cost):
 
 def browse(root, client, source, *, automatic=False, cancelled=lambda: False, include_clips=False):
     """在后台运行，网络等待期间不持锁。只把最终一条放进见闻，不更新用户偏好。"""
+    if not platforms.supports(source, "browse"):
+        return None, "这个来源不能自动浏览。"
     now = beijing_now()
     with LOCK:
         state = load(root)
@@ -276,9 +345,7 @@ def browse(root, client, source, *, automatic=False, cancelled=lambda: False, in
             return None, ""
         if automatic:
             change(root, attempted=now.isoformat())
-    rows, notices = public_feed.fetch_items(source)
-    if include_clips and automatic and source == "all" and client is not None:
-        rows = rows + video_sources.catalog()
+    rows, notices = platforms.fetch_items(source, include_clips=include_clips and automatic and client is not None)
     if cancelled():
         return None, ""
     if not rows:
@@ -286,7 +353,11 @@ def browse(root, client, source, *, automatic=False, cancelled=lambda: False, in
     memory = load_memory(root / storage.MEMORIES, notify=False)
     profile = growth.load(root, create=False) if memory and memory["mode"] != "暂停" else None
     likes = profile["interests"] if profile else {}
-    candidates = shortlist(rows, state["items"], likes, emotions.load_mood(root, now) or {}, now)
+    levels = None
+    if automatic and source == "all":
+        snapshot = needs.snapshot(root, now) or {}
+        levels = {entry["name"]: entry["value"] for entry in snapshot.get("items", [])}
+    candidates = shortlist(rows, state["items"], likes, emotions.load_mood(root, now) or {}, now, levels=levels)
     if not candidates:
         return None, " ".join(notices) or "这批内容已经逛过了。"
     now = beijing_now()
@@ -299,36 +370,91 @@ def browse(root, client, source, *, automatic=False, cancelled=lambda: False, in
     if not choice or cancelled():
         return None, note
     index, rating, opinion, comment = choice
-    selected = candidates[index]
+    return _remember(root, candidates[index], now, automatic, cancelled, (rating, opinion, comment),
+                     " ".join(filter(None, [note, *notices])))
+
+
+def add_douyin(root, client, row, *, reflect=False, cancelled=lambda: False):
+    """手动分享不取网页，默认不发请求。再次分享可以给只有链接的条目补充资料。"""
+    if not _valid(row) or not platforms.supports(row["source"], "import"):
+        raise ValueError("请检查作品链接，标题和简介里只放作品内容。")
+    if cancelled():
+        return None, ""
+    submitted = douyin.parse(row["url"], row["title"], row["summary"])
+    row = submitted.copy()
+    row.update(id=_id(row["url"]), topic=_topic(row))
+    with LOCK:
+        state = load(root)
+        old = next((r for r in state["items"] if r["id"] == row["id"]), None)
+    if old:
+        if old.get("watch") or old["opinion"]:
+            return old, "已经收下这条了，原来的感想和笔记都还在。"
+        if not douyin.has_title(row):
+            row["title"] = old["title"]
+        row["summary"] = row["summary"] or old["summary"]
+        if not _valid(row):
+            return old, "补充的资料和原有内容有冲突，已保留原来的记录。"
+        row["topic"] = _topic(row)
+        if not reflect and all(old[k] == row[k] for k in FIELDS):
+            return old, "这条已经收下啦。"
+    now = beijing_now()
+    reaction = (0, "", "")
+    note = "存好啦，没有打开原作。"
+    if douyin.link_only(submitted):
+        note = "收好链接啦，等你分享简介或片源。"
+    elif reflect:
+        choice, note = _think(root, client, [submitted], now, False, cancelled)
+        if choice:
+            reaction = choice[1:]
+        elif not cancelled():
+            note = "收好啦，这次还没有特别想说的。"
+    return _remember(root, row, now, False, cancelled, reaction, note, old=old)
+
+
+def _remember(root, selected, now, automatic, cancelled, reaction, note, *, old=None):
+    """与其他任务合并时再查一次记录，清空、播放或其他更新后不回写过期结果。"""
+    rating, opinion, comment = reaction
     row = {field: selected[field] for field in (*FIELDS, "topic", "id")}
-    row.update(at=now.isoformat(), automatic=automatic, when=now.strftime("%m/%d %H:%M"), rating=rating,
-               opinion=opinion, comment=comment)
+    row.update(at=now.isoformat(), automatic=automatic, when=now.strftime("%m/%d %H:%M"),
+               rating=rating, opinion=opinion, comment=comment)
     with LOCK:
         state = load(root)
         if cancelled() or (automatic and not state["auto"]):
             return None, ""
-        if any(row["id"] == r["id"] for r in state["items"]):
-            return None, "这条已经收下啦。"
-        row["number"] = 1 + max((r["number"] for r in state["items"]
-                                 if r["source"] == row["source"] and r["at"][:10] == row["at"][:10]), default=0)
-        change(root, items=[row] + state["items"][:LIMIT-1])
+        items = state["items"]
+        existing = next((r for r in items if r["id"] == row["id"]), None)
+        # 模型等待期间用户可以改草稿，合并时以磁盘上的手改版本为准。
+        if existing and old and dict(existing, edited_comment="") == dict(old, edited_comment=""):
+            old = existing
+        if existing != old:
+            return existing, "这条见闻有变化，保留最新记录。"
+        if old:
+            row.update({k: old[k] for k in ("number", "when", "at", "edited_comment") if k in old})
+            items[items.index(old)] = row
+        else:
+            row["number"] = 1 + max((r["number"] for r in items if r["source"] == row["source"]
+                                     and r["at"][:10] == row["at"][:10]), default=0)
+            items = [row] + items[:LIMIT-1]
+        change(root, items=items)
     if opinion:
         needs.record(root, beijing_now(), "探索", satisfaction=.5 + .35 * rating)
-    return row, " ".join(filter(None, [note, *notices]))
+    return row, note
 
 
 def question(row):
     """草稿只用来源和当日次序指代选中的条目，网页文本不会变成用户说的话。"""
     stamp = datetime.fromisoformat(row["at"])
-    place = {"bili": "在 B 站挑的", "clip": "挑的", "local": "和我看的"}.get(row["source"], "挑的")
-    kind = {"bili": "条视频", "clip": "部短片", "local": "部视频"}.get(row["source"], "篇文章")
+    place = {"bili": "在 B 站挑的", "douyin": "收到的抖音分享里", "local": "和我看的"}.get(row["source"], "挑的")
+    kind = {"bili": "条视频", "douyin": "条视频", "clip": "部短片", "local": "部视频"}.get(row["source"], "篇文章")
     return f"聊聊你{stamp:%m月%d日}{place}第{row['number']}{kind}吧～"
 
 
-ASK = re.compile(r"随便逛逛|(?:你|Doro|最近|今天|昨天|刚才|刚刚|上网|B\s*站).{0,12}"
+ASK = re.compile(r"随便逛逛|(?:你|Doro|最近|今天|昨天|刚才|刚刚|上网|B\s*站|抖音).{0,12}"
                  r"(?:逛到|逛了|逛过|刷到|刷了|看到|看了|读到|读了|发现|有).{0,6}"
                  r"(?:什么|啥|哪|有趣|好玩|好看|新鲜|分享)|(?:有|有没有).{0,5}(?:新发现|新见闻)", re.I)
-REF = re.compile(r"聊聊你\d{2}月\d{2}日(?:在 B 站挑的|挑的|和我看的)第\d+(?:条视频|篇文章|部短片|部视频)")
+REF = re.compile(r"聊聊你\d{2}月\d{2}日(?:在 B 站挑的|收到的抖音分享里|挑的|和我看的)第\d+(?:条视频|篇文章|部短片|部视频)")
+DOUYIN_ASK = re.compile(r"(?:聊聊|说说|分享给你|发给你|你.{0,4}(?:喜欢|觉得|看了|看看|看过)(?:那条|这条)).{0,10}抖音|"
+                        r"抖音.{0,12}(?:怎么样|看了没|看过吗|什么想法|感想|怎么评论|收到了吗)")
 WATCH = re.compile(r"(?:你|Doro).{0,6}(?:正在看|在看)(?:什么|啥|哪|视频|短片)|"
                    r"(?:视频|短片).{0,8}(?:讲|演|发生|什么|啥|看到|看完|看懂|怎么样|后来|结局|内容)|"
                    r"看到哪[了儿里]|(?:你|Doro)(?:现在|刚刚|已经)?看(?:完|懂)(?:了|没|啦|吗|嘛|呀|呢|没有)+[？?！!。]*$", re.I)
@@ -340,31 +466,44 @@ FOLLOW_UP = re.compile(r"那[条篇个].{0,8}(?:简介|草稿|评论|内容|说|
                        r"(?:怎么|为什么|为啥).{0,5}(?:喜欢|选中|挑中|感兴趣)|评论草稿")
 
 
+def _asked_source(text):
+    if "抖音" in text:
+        return "douyin"
+    if re.search(r"B\s*站|哔哩", text, re.I):
+        return "bili"
+    return "article" if "文章" in text else ""
+
+
 def for_chat(root, text, now, last_question=""):
     """仅在明确问见闻时取一条；空结果也让模型知道没有依据。"""
     if re.search("别再|不用|不想|不要", text):
         return None
     ref = REF.search(text)
+    source = _asked_source(text)
+    follow_source = ""
     watching = bool(WATCH.search(text))
     from core import video
     live = video.live_row(root)
     if live and re.search(r"(?:你|Doro)(?:现在|刚才|刚刚)?在(?:干嘛|干什么|做什么|忙什么)", text, re.I):
         watching = True
-    if not ref and (FOLLOW_UP.search(text) or MORE.search(text) or watching):
+    if not ref and not source and (FOLLOW_UP.search(text) or MORE.search(text) or watching):
         ref = REF.search(last_question)
         watching |= bool(WATCH.search(last_question) and MORE.search(text))
-    if not ref:
+        if not ref and (ASK.search(last_question) or DOUYIN_ASK.search(last_question)):
+            follow_source = _asked_source(last_question)
+    if not ref and not follow_source:
         if re.match(r"我(?:今天|最近|刚才|昨天|刚刚)", text) and not re.search("你|Doro", text, re.I):
             return None
-        if not (watching or ASK.search(text) or re.search(r"(?:聊聊|说说|分享).{0,8}(?:逛|刷到|看到|新发现)", text)):
+        if not (watching or ASK.search(text) or DOUYIN_ASK.search(text)
+                or re.search(r"(?:聊聊|说说|分享).{0,8}(?:逛|刷到|看到|新发现)", text)):
             return None
-        if not watching and not re.search(r"上网|网上|B\s*站|哔哩|逛|刷|文章|视频|短片|有趣|好玩|新鲜|新见闻|新发现", text, re.I):
+        if not watching and not re.search(r"上网|网上|B\s*站|哔哩|抖音|逛|刷|文章|视频|短片|有趣|好玩|新鲜|新见闻|新发现", text, re.I):
             return None
     try:
         items = load(root)["items"]
     except (OSError, ValueError, RecursionError):
         items = ()
-    source = ("bili" if re.search(r"B\s*站|哔哩", text, re.I) else "article" if "文章" in text else "")
+    source = source or follow_source
     active = live["id"] if live else None
     if live:
         items = [live if r["id"] == active else r for r in items]
@@ -379,15 +518,23 @@ def for_chat(root, text, now, last_question=""):
         else:
             if source and row["source"] != source:
                 continue
+            if platforms.supports(row["source"], "import") and not source:
+                # 泛问“今天自己逛到什么”不带出朋友存到本机的资料。
+                if not (watching and active == row["id"]):
+                    continue
             if row["source"] == "local" and (not (watching or "视频" in text) or "网上" in text or "上网" in text):
                 continue
             if not source and (watching or "视频" in text or "短片" in text) and row["source"] == "article":
                 continue
-            age = (now.date() - datetime.fromisoformat(row["at"]).date()).days
+            age = (now.date() - _seen_date(row)).days
             if (not 0 <= age <= 7 and active != row["id"]) or ("今天" in text and age) or ("昨天" in text and age != 1):
                 continue
         if row.get("watch"):
             return video.context(root, row)
+        if row["source"] == "douyin":
+            return {"来源": "用户分享的抖音作品", "分享时间": row["when"],
+                    "了解程度": platforms.understanding(row), "标题": platforms.title(row),
+                    "简介": row["summary"], "当时的感想": row["opinion"], "未发布的草稿": row["comment"]}
         return {"来源": SOURCES[row["source"]], "浏览时间": row["when"], "标题": row["title"],
                 "简介": row["summary"], "当时的感想": row["opinion"], "未发布的草稿": row["comment"]}
     return {}
