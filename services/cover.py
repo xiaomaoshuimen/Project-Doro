@@ -9,54 +9,131 @@ ENGINE = Path(__file__).resolve().parents[1] / "tools" / "cover_engine" / "sing.
 MEDIA = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".aif", ".aiff",
          ".opus", ".mp4", ".mkv", ".mov", ".webm")
 EVENT_MARK = "DORO_COVER "
+_ADDRESS = re.compile(r"^doro[,，、\s]*", re.I)
+_ENDING = "。？！!?～~ "
+_WANT = r"(?:我(?:今天|现在)?|(?:今天|现在)我?)?好?想听听?"
 _REQUEST = re.compile(
-    r"(?:doro[,，、\s]*)?(?:(?:今天|现在|我)?(?:好)?想听(?:听)?(?:你)?|"
-    r"(?:(?:请|能不能|可以|帮我|麻烦你|给我|你|来|再)\s*){0,3})"
-    r"(?:翻唱|唱)(?:一下|一段|一首|首|个)?\s*(.{0,100})", re.IGNORECASE,
+    rf"(?P<please>{_WANT}你?|"
+    r"(?:(?:请|能不能|能否|可不可以|可以|帮我|麻烦你|给我|为我|你|来|再)\s*){0,4})"
+    r"(?:(?:翻唱|唱)(?P<count>一下|一段|一首|首|个)?|点一?首|来一?首)\s*(?P<title>.*)"
 )
+_CONTROLS = {
+    "cancel": r"(?:取消|停止)(?:点歌|翻唱|唱歌)|(?:先)?(?:不用|别|不要)唱了",
+    "stop": r"停止播放|停歌|(?:关掉|停掉|停止)(?:音乐|这首歌)|别放了|不用放了",
+    "pause": r"(?:先)?(?:把(?:音乐|这首歌)暂停(?:一下)?|暂停(?:一下)?(?:播放)?(?:音乐|这首歌)?)",
+    "resume": r"(?:(?:继续|接着)(?:播放?|放)|恢复播放)(?:音乐|这首歌)?",
+    "replay": r"(?:再放|再播|再播放|再唱)一(?:遍|次)|重播(?:这首歌)?|重新播放(?:这首歌)?",
+    "status": r"(?:翻唱|点歌)(?:的)?进度|(?:歌|歌曲)?(?:翻唱|唱|准备)好了吗|(?:翻唱|唱)完了吗",
+}
+
+
+def song_control(text: str) -> str | None:
+    """识别整句的音乐控制意图，是否有对应的任务或歌曲由界面判断。"""
+    if len(text.splitlines()) != 1:
+        return None
+    text = _ADDRESS.sub("", text.strip().rstrip(_ENDING))
+    for action, pattern in _CONTROLS.items():
+        if action in ("pause", "resume"):
+            pattern = rf"(?:请|能不能|可以|麻烦你)?(?:帮我)?(?:{pattern})(?:好吗|可以吗|吗|吧|呀|啦|嘛|呗)?"
+        else:
+            pattern = rf"(?:请|帮我)?(?:{pattern})(?:吧|呀|啦|嘛|呗)?"
+        if re.fullmatch(pattern, text):
+            return action
+    return None
+
+
+def song_choice(text: str) -> int | None:
+    """只有在等用户选歌时才调用。返回从 1 开始的序号。"""
+    if len(text.splitlines()) != 1:
+        return None
+    text = _ADDRESS.sub("", text.strip().rstrip(_ENDING))
+    match = re.fullmatch(
+        r"(?:我?就?选|我要|就要|就)?\s*第?\s*([1-9][0-9]?|[一二三四五六七八九十])\s*"
+        r"(?:个|首|号|条|个版本)?(?:吧|呀|啦|好了)?", text,
+    )
+    if not match:
+        return None
+    value = match[1]
+    return int(value) if value.isdigit() else "一二三四五六七八九十".index(value) + 1
 
 
 def song_request(text: str) -> str | None:
-    """只拦截点歌请求。讨论音乐、引用命令或闲聊时保留原有对话流程。"""
-    text = text.strip().rstrip("。？！!?～~ ").strip()
-    if text in ("本地翻唱", "打开翻唱", "翻唱", "点歌", "唱歌", "翻唱歌曲"):
+    """明确点歌才返回曲名。缺少曲名时返回空串，普通聊天返回 None。"""
+    if len(text.splitlines()) != 1 or len(text) > 160 or song_control(text):
+        return None
+    text, addressed = _ADDRESS.subn("", text.strip().rstrip(_ENDING))
+    if text in ("本地翻唱", "点歌翻唱", "打开翻唱", "翻唱", "点歌", "唱歌", "翻唱歌曲"):
         return ""
-    if text.startswith(("翻唱 ", "点歌 ", "/cover ")):
-        name = text.split(maxsplit=1)[-1].strip()
-        return name.strip('"《》“”')
+    if re.fullmatch(rf"{_WANT}你(?:翻唱|唱)的歌(?:曲)?(?:呀|啦|嘛)?", text):
+        return ""
+    # 只说“想听”时要求书名号和完整的曲名，不从后面的一段闲聊里猜。
+    if listen := re.fullmatch(rf"{_WANT}\s*《([^《》]{{1,80}})》(?:吧|呀|啦|嘛)?", text):
+        return listen[1].strip() or None
+    # 明确的命令和自然说法共用校验，避免把“点歌 怎么用”当成歌名。
+    command = re.fullmatch(r"(?:点歌|翻唱|/cover)(?:\s+|[：:]|(?=《))\s*(.+)", text)
     match = _REQUEST.fullmatch(text)
-    if not match:
+    if command:
+        name = command[1].strip()
+    elif match:
+        name = match["title"].strip()
+    else:
         return None
-    name = match.group(1).strip()
-    name = re.sub(r"(?:给我听听|给我听|好不好|可以吗|好吗|吧|嘛|呀|吗)$", "", name).strip()
-    if name in ("", "歌", "首歌", "一首歌", "首", "一首", "首歌给我"):
+    name = re.sub(r"(?:好不好|可以吗|好吗|吧|嘛|呀|吗|呗)$", "", name).strip()
+    name = re.sub(r"给我听听?$", "", name).strip()
+    if name in ("", "歌", "歌曲", "歌给我", "首歌", "一首歌", "首", "一首", "首歌给我"):
         return ""
-    quoted = re.fullmatch(r"《([^《》\n]{1,80})》", name)
+    quoted = re.fullmatch(r'《([^《》]{1,80})》|"([^"]{1,80})"|“([^“”]{1,80})”', name)
     if quoted:
-        return quoted.group(1).strip() or None
-    if not re.match(r"^(?:doro|请|给我|帮我|我想听你|唱一首|唱首|翻唱一首)", text, re.I):
-        return None
-    if re.fullmatch(r"[\w ·\-]{1,36}", name) and not re.search(
-            r"^(?:歌|得|的|了|过|什么|不|起来|一首什么|完|给|着|到|哪个|哪首)|怎么样|为什么|怎么|好听", name):
+        return quoted[quoted.lastindex].strip() or None
+    if re.fullmatch(r"ccmixter\s+#?[1-9][0-9]{0,9}", name, re.I):
         return name
-    return None
+    # 没有书名号的弱语气，如“你唱歌好听吗”，不能自动发起付费任务。
+    if not command and not addressed and not match["count"] and match["please"] in ("", "你"):
+        if not text.startswith(("来首", "来一首", "点首", "点一首")):
+            return None
+    if not re.fullmatch(r"[\w ·\-]{1,80}", name):
+        return None
+    if re.search(
+        r"^(?:歌|得|的|了|过|什么|起来|完|给|着|到|哪|别唱|不要唱|不用唱|好啦|好了|帮助|help$)"
+        r"|怎么|为什么|好听|多少钱|什么意思|有什么|能否|要不要|会不会|教程|功能|声音|歌词|是否", name, re.I,
+    ):
+        return None
+    return name
 
 
 def _local(path: Path) -> bool:
     return path.is_absolute() and not str(path).startswith(("\\\\", "//"))
 
 
-def find_song(title: str) -> Path | None:
-    """只在用户专门留给 Doro 的曲库里按完整歌名匹配。有重名则让用户选。"""
+def library_tracks(title: str) -> list[Path]:
+    """只搜索专用曲库。完整文件名优先，其次是「歌手 - 歌名」格式。"""
     title = title.strip()
     library = HOME / "songs"
     if not title or not _local(library) or any(c in title for c in '\\/:*?"<>|\r\n'):
-        return None
+        return []
     try:
-        matches = [p for p in library.iterdir()
-                   if p.suffix.lower() in MEDIA and p.stem.casefold() == title.casefold()
-                   and not p.is_symlink() and p.is_file()]
-    except OSError:
+        if not library.exists():
+            return []
+        if library.is_symlink() or library.is_junction():
+            raise ValueError("请使用本地曲库文件夹，不支持目录链接。")
+        exact, others = [], []
+        for path in library.iterdir():
+            if path.suffix.lower() not in MEDIA or path.is_symlink() or not path.is_file():
+                continue
+            if path.stem.casefold() == title.casefold():
+                exact.append(path)
+            elif path.stem.casefold().rpartition(" - ")[-1] == title.casefold():
+                others.append(path)
+        return sorted(exact or others)
+    except OSError as exc:
+        raise ValueError("本地曲库读取失败，请检查文件夹权限。") from exc
+
+
+def find_song(title: str) -> Path | None:
+    """兼容只需要一个确定本地文件的调用者。"""
+    try:
+        matches = library_tracks(title)
+    except ValueError:
         return None
     return matches[0] if len(matches) == 1 else None
 

@@ -29,7 +29,7 @@ GROUPS = {
     ),
 }
 MAIN = (("对话", "chat", "对话"), ("查看", "view", "查看"),
-        ("随便逛逛", "wish", "随便逛逛"), ("本地翻唱", "music", "本地翻唱"),
+        ("随便逛逛", "wish", "随便逛逛"), ("点歌翻唱", "music", "点歌翻唱"),
         ("同步时间", "sync", "同步时间"), ("设置", "settings", "设置"))
 MARGIN, GAP = 10, 8
 STYLE = """
@@ -232,7 +232,7 @@ class ChatMenu(QWidget):
             self.panel.settings_requested.emit()
         elif command == "随便逛逛":
             self.panel.explore_requested.emit()
-        elif command == "本地翻唱":
+        elif command == "点歌翻唱":
             self.panel.cover_requested.emit("")
         else:
             self.panel.send(command)

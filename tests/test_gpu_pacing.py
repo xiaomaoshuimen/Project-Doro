@@ -79,6 +79,19 @@ class HookTests(unittest.TestCase):
         self.assertIsNone(self.hook(None, None, "unchanged"))
         self.sync.assert_called()
 
+    def test_cpu_time_already_counts_as_a_gpu_break(self):
+        self.meter.return_value.running_seconds.side_effect = [None, .10, .15, None]
+        self.bind()
+        self.step(.20)
+        self.sleep.assert_not_called()
+        self.step(.20)
+        self.assertAlmostEqual(self.now, 100.50)
+        self.step(.20)
+        report = self.p.report()
+        self.assertEqual(report["actual_rest_seconds"], .3)
+        self.assertEqual(report["measured_gpu_seconds"], .25)
+        self.assertEqual(report["fallback_intervals"], 1)
+
     def test_absent_meter_limits_at_half_and_caps_cold_start_pause(self):
         self.meter.side_effect = OSError()
         self.bind()

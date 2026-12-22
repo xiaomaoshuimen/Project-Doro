@@ -55,6 +55,22 @@ LINES = {
     ),
 }
 
+# 同样按 _tone 从轻声到活泼排列。点歌不占用日常操作的回应次数。
+_SONG_LINES = (
+    "想挨着你，安安静静听完这首。",
+    "有点点害羞，还是想唱给你听。",
+    "你点歌，我来唱。这样真好呀。",
+    "听到喜欢的地方，跟我一起哼呀～",
+    "这首送你，再偷偷送你一个抱抱！",
+)
+_CLIP_LINES = (
+    "想用这一小段，陪你歇一会儿。",
+    "就当我在你旁边轻轻哼了几句。",
+    "这几句，想凑近一点唱给你听。",
+    "一小段也想认认真真唱给你呀～",
+    "嘿嘿，就这几句，咱俩一起哼！",
+)
+
 
 @dataclass(frozen=True)
 class Plan:
@@ -93,6 +109,23 @@ class Feedback:
         self._last = {}
         self._face_gap = 0
         self._recent = deque(maxlen=5)
+        self._last_song = {}
+        self._song_face_gap = 0
+
+    def song_line(self, mood=None, *, clip=False) -> str:
+        """歌曲卡片后的独立短句。整首和片段各自避开上一次的措辞。"""
+        mood = mood or {}
+        options, _ = _tone(mood)
+        index = self._rng.choice([i for i in options if i != self._last_song.get(clip)])
+        self._last_song[clip] = index
+        line = (_CLIP_LINES if clip else _SONG_LINES)[index]
+        if self._song_face_gap:
+            self._song_face_gap -= 1
+        elif self._rng.random() < .15:
+            face = "(〃▽〃)" if mood.get("害羞", 0) >= 12 else "(｡･ω･｡)"
+            line = line.rstrip("。") + " " + face
+            self._song_face_gap = 3
+        return line
 
     def observe(self, event) -> tuple[str, ...] | None:
         """只记已完成操作的类别，返回本次之前的经历。合并连续操作时也保留先后顺序。"""

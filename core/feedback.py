@@ -46,8 +46,15 @@ def reserve(root, now):
     return True
 
 
+# 歌曲卡片只提供这一条事实，既不接收曲目信息，也不回顾最近的操作。
+SONG_FACTS = {
+    "song_ready": "我刚把自己翻唱的一整首歌发给了朋友",
+    "clip_ready": "我刚把自己翻唱的一小段歌发给了朋友",
+}
+
 # 唯一可发送的操作信息。用户设置的值、文件名、图片和聊天都不在请求里。
 FACTS = {
+    **SONG_FACTS,
     "sync_ok": "我的时间已同步成功",
     "sync_accurate": "核对后发现我的时间原本就很准",
     "sync_failed": "这次没能同步我的时间，原因未知",
@@ -69,9 +76,18 @@ def _messages(event, mood, recent):
             if type(value) in (int, float) and 0 <= value <= 100:
                 state[name] = value
     tone = personality.describe_mood(state)
-    instruction = (
-        f"你是桌面伙伴{NAME}，{personality.DEFAULT_STYLE}，{personality.CORE}"
-        f"此刻{tone}。像亲近的朋友，第一人称随口说一句，体现这次的变化或结果。"
+    instruction = f"你是桌面伙伴{NAME}，{personality.DEFAULT_STYLE}，{personality.CORE}此刻{tone}。"
+    if event in SONG_FACTS:
+        instruction += (
+            "歌曲卡片已经发出。像跟亲近的朋友聊天，用第一人称「我」自然说一句心里话，"
+            "只说自己想和对方分享歌声的感受或小心愿，不追问，别汇报准备成功、任务完成或播放状态。"
+            "你不知道歌的内容，别编歌名、歌词、旋律、演唱细节、听过的经历或对方的反应。"
+            "只输出一句不超过24字的中文，偶尔用颜文字。"
+        )
+        return [{"role": "system", "content": instruction},
+                {"role": "user", "content": SONG_FACTS[event] + "。"}]
+    instruction += (
+        "像亲近的朋友，第一人称随口说一句，体现这次的变化或结果。"
         "若同一件事反复发生或刚好反过来，可以顺着这种变化俏皮地感叹一句。"
         "之前的操作仅供联想，不逐条复述。别猜用户用意、图片内容或失败原因，不编经历。"
         "只输出一句不超过24字的中文，偶尔用颜文字。"
@@ -81,7 +97,8 @@ def _messages(event, mood, recent):
     elif event in SIZE_WORDS:
         direction = "变大" if event == "larger" else "变小"
         instruction += f"这次我{direction}了。只说本次相对刚才的变化，方向必须明确，不猜最终尺寸，不回顾之前的大小。"
-    past = "、".join(FACTS[key] for key in recent[-5:] if type(key) is str and key in FACTS)
+    past = "、".join(FACTS[key] for key in recent[-5:]
+                    if type(key) is str and key in FACTS and key not in SONG_FACTS)
     content = (f"之前按顺序发生了：{past}。\n" if past else "") + f"这次：{FACTS[event]}。"
     return [{"role": "system", "content": instruction}, {"role": "user", "content": content}]
 
@@ -125,6 +142,22 @@ UNSUPPORTED = re.compile(r"电脑|系统|设备|手机|服务器|网络故障|�
 LINE = re.compile(r"[\u4e00-\u9fff，,、…～~ ]+[！!？?。～~]*\s*(?:[（(][▽ω･｡≧≦〃๑•ᴗ✧˘˶´｀ˊˋ^_ノ]+[）)])?")
 
 
+def _song_matches(event, text):
+    """只采用分享心情的短句。状态、歌曲细节和对方的反应均无法从卡片事实推断。"""
+    line = text.replace(" ", "")
+    if "我" not in line or not re.search(r"想|陪|一起|给你|送你|靠近|抱抱|害羞|紧张|开心|欢喜|期待", line):
+        return False
+    if re.search(r"[？?]|准备|任务|成功|完成|生成|搞定|好了|好啦|播放|放完|暂停|发送|上传|卡片|唱完[了啦]|"
+                 r"歌名|歌词|旋律|节奏|曲调|副歌|主歌|高音|低音|伴奏|音色|唱得|唱错|跑调|"
+                 r"听过|听了|听见|听到|上次|还记得|你[^，,我]{0,3}(?:笑|哭|感动|喜欢|开心|满意|陶醉)", line):
+        return False
+    # 歌名也可能没有书名号。唱、听、哼后面接不明内容时宁可用本地句子。
+    if re.search(r"[唱听哼](?![给歌完着你我这几一的声下会听唱哼]|起来)[\u4e00-\u9fff]{2}", line):
+        return False
+    wrong_scope = r"整首|整曲|全曲|完整版" if event == "clip_ready" else r"片段|选段|这几句|这一小段"
+    return not re.search(wrong_scope, line)
+
+
 def _checked(event, text):
     if not isinstance(text, str):
         return ""
@@ -142,6 +175,8 @@ def _checked(event, text):
         return text if matches and not re.search(forbidden, rest) else ""
     if re.search(r"校时|同步|失败|出错", text):
         return ""
+    if event in SONG_FACTS:
+        return text if _song_matches(event, text) else ""
     if event in SIZE_WORDS:
         return text if _size_matches(event, text) else ""
     return "" if re.search(OPPOSITE[event], text) else text

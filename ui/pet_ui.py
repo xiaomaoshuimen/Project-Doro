@@ -70,6 +70,56 @@ def paint_backdrop(p, rect, background):
     p.drawPath(outline)
 
 
+class SongBar(QFrame):
+    """聊天里的播放条。只显示播放器传来的状态，按钮不提交输入框。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("songBar")
+        self.setFixedHeight(38)
+        self.setStyleSheet("""
+            QFrame#songBar {background:white; border:1px solid #d3e4fb; border-radius:18px;}
+            QLabel {color:#31547d; font-size:12px;}
+            QPushButton {color:#43648c; background:#edf4ff; font-size:12px;
+                         border:none; border-radius:13px;}
+            QPushButton:hover {background:#dbeaff;}
+            QPushButton#pauseSong {background:#3474ea; color:white;}
+            QPushButton#pauseSong:hover {background:#205fd6;}
+        """)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 5, 6, 5)
+        row.setSpacing(6)
+        note = QLabel()
+        note.setPixmap(icon("music", "#3474ea").pixmap(16, 16))
+        row.addWidget(note)
+        self.label = QLabel()
+        self.label.setTextFormat(Qt.PlainText)
+        self.label.setMinimumWidth(0)
+        row.addWidget(self.label, 1)
+        self.pause = QPushButton("暂停")
+        self.pause.setObjectName("pauseSong")
+        self.stop = QPushButton("停止")
+        self.stop.setAccessibleName("停止播放")
+        for item in (self.pause, self.stop):
+            item.setFixedSize(48, 26)
+            item.setFocusPolicy(Qt.TabFocus)
+            item.setCursor(Qt.PointingHandCursor)
+            row.addWidget(item)
+        self.hide()
+
+    def display(self, title, paused):
+        if not title:
+            self.hide()
+            return
+        state = "已暂停" if paused else "播放中"
+        text = f"{state} · {' '.join(title.split())}"
+        self.label.setText(self.label.fontMetrics().elidedText(text, Qt.ElideRight, 167))
+        self.label.setAccessibleName(text)
+        self.pause.setText("继续" if paused else "暂停")
+        self.pause.setAccessibleName("继续播放" if paused else "暂停播放")
+        self.show()
+
+
 class ChatPanel(QWidget):
     MAX_BUBBLES = 80
     submitted = Signal(str)
@@ -175,6 +225,8 @@ class ChatPanel(QWidget):
             shortcuts.addWidget(item, 1)
             self.controls.append(item)
         layout.addLayout(shortcuts)
+        self.song_bar = SongBar()
+        layout.addWidget(self.song_bar)
         composer = QFrame()
         composer.setObjectName("composer")
         composer.setStyleSheet("QFrame#composer {background:white; border:1px solid #b9d4f9; border-radius:20px;}")
@@ -294,10 +346,13 @@ class ChatPanel(QWidget):
         bubble = Bubble(text, mine, self.width() - 86)
         if mine:
             bubble.menu_provider = self.bubble_menu
+        return self.add_message(bubble, mine, scroll=scroll)
+
+    def add_message(self, bubble, mine=False, *, scroll=True):
         self.bubbles.addWidget(bubble, 0, Qt.AlignRight if mine else Qt.AlignLeft)
         self.trim_bubbles(keep=bubble)
         if scroll:
-            QTimer.singleShot(0, self.show_latest)
+            QTimer.singleShot(0, self, self.show_latest)
         return bubble
 
     def trim_bubbles(self, keep=None):
@@ -310,6 +365,8 @@ class ChatPanel(QWidget):
         dialogue = getattr(self, "dialogue", None)
         if dialogue is not None:
             protected.update(item.bubble for item in dialogue.messages if item.bubble is not None)
+            if dialogue.song_chat and dialogue.song_chat.card is not None:
+                protected.add(dialogue.song_chat.card)
         index = 0
         while self.bubbles.count() > self.MAX_BUBBLES and index < self.bubbles.count():
             widget = self.bubbles.itemAt(index).widget()
@@ -408,7 +465,7 @@ class ChatPanel(QWidget):
         if bubble is not None:
             self.bubbles.insertWidget(index, bubble, 0, Qt.AlignRight)
             bubble.show()
-        QTimer.singleShot(0, self.show_latest)
+        QTimer.singleShot(0, self, self.show_latest)
 
     def withdraw(self, bubble):
         if self.editor is not None:
@@ -422,7 +479,7 @@ class ChatPanel(QWidget):
                 old.hide()
                 old.deleteLater()
         self.trim_bubbles()
-        QTimer.singleShot(0, self.show_latest)
+        QTimer.singleShot(0, self, self.show_latest)
         return True
 
     def show_latest(self):
@@ -432,6 +489,8 @@ class ChatPanel(QWidget):
             bar.setValue(min(bar.maximum(), max(0, last.y() - 6)))
 
     def clear_messages(self):
+        if self.dialogue.song_chat is not None:
+            self.dialogue.song_chat.detach()
         self.close_page()
         self.dialogue.end_playback()
         if self.bubble_popup is not None:
@@ -455,8 +514,11 @@ class ChatPanel(QWidget):
     def restore_messages(self, records):
         """切回旧对话只恢复最近的气泡。完整内容仍可在聊天记录里翻阅。"""
         for record in records[-self.MAX_BUBBLES:]:
-            self.add_bubble(record["content"], record["role"] == "user", scroll=False)
-        QTimer.singleShot(0, self.show_latest)
+            if record["role"] == "song" and self.dialogue.song_chat is not None:
+                self.add_message(self.dialogue.song_chat.restored_card(record["song"]), scroll=False)
+            else:
+                self.add_bubble(record["content"], record["role"] == "user", scroll=False)
+        QTimer.singleShot(0, self, self.show_latest)
 
     def reading_page(self):
         return self.pages.currentWidget() != self.chat_view

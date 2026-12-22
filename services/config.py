@@ -6,6 +6,7 @@ from threading import RLock
 from services import diagnostics, pricing, storage
 
 DEFAULTS = {
+    "history": {"resume_on_start": True},
     "awareness": {"enabled": False},
     "model": {"name": pricing.MODEL, "context_turns": 10, "timeout": 15, "max_retries": 1},
     "thinking": {"mode": "联网", "daily_limit": 15, "daily_budget": 0.10},

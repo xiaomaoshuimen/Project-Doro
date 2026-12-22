@@ -1,12 +1,12 @@
-"""在用户确认后切换聊天记录目录，实际迁移由存储模块负责。"""
+"""设置下次启动的对话和记录保存位置，实际迁移由存储模块负责。"""
 from pathlib import Path
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
                                QPushButton, QVBoxLayout, QWidget)
 
-from services import history_store
+from services import config, history_store
 from ui.settings import require_idle
 
 
@@ -19,6 +19,21 @@ class HistoryPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
+        startup_row = QHBoxLayout()
+        label = QLabel("启动 Doro 时")
+        startup_row.addWidget(label)
+        self.resume_on_start = config.load_config(self.root)["history"]["resume_on_start"]
+        self.startup = QComboBox()
+        self.startup.setAccessibleName(label.text())
+        label.setBuddy(self.startup)
+        self.startup.addItem("继续上次对话", True)
+        self.startup.addItem("新建对话", False)
+        self.startup.setCurrentIndex(0 if self.resume_on_start else 1)
+        startup_row.addWidget(self.startup, 1)
+        hint = QLabel("下次启动生效")
+        hint.setObjectName("note")
+        startup_row.addWidget(hint)
+        layout.addLayout(startup_row)
         title = QHBoxLayout()
         title.addWidget(QLabel("当前保存位置"), 1)
         size = QLabel()
@@ -67,15 +82,13 @@ class HistoryPage(QWidget):
         self.clear_button.setAutoDefault(False)
         self.clear_button.setEnabled(False)
         self.clear_button.clicked.connect(self.clear_history)
+        self.startup.currentIndexChanged.connect(self.update_clear_button)
         clear.addWidget(self.clear_button)
         layout.addSpacing(5)
         layout.addLayout(clear)
         try:
             path = history_store.history_path(self.root)
-            self.current = path.parent
-            self.address.setText(str(path))
-            self.address.setToolTip(str(path))
-            self.address.setCursorPosition(0)
+            self.show_address(path)
             active = history_store.active_path(self.root)
             self.select(self.current)
             count = active.stat().st_size if active.exists() else 0
@@ -88,6 +101,12 @@ class HistoryPage(QWidget):
             choose.setEnabled(False)
             reset.setEnabled(False)
             folder.setEnabled(self.current is not None)
+
+    def show_address(self, path):
+        self.current = path.parent
+        self.address.setText(str(path))
+        self.address.setToolTip(str(path))
+        self.address.setCursorPosition(0)
 
     def open_folder(self):
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.current))):
@@ -103,13 +122,18 @@ class HistoryPage(QWidget):
     def select(self, folder):
         self.target = folder
         changed = self.target != self.current
-        self.clear_button.setEnabled(not changed)
-        self.clear_button.setToolTip("请先保存或取消位置变更" if changed else "只清空当前保存位置中的所有对话")
+        self.update_clear_button()
         self.pending.setText("保存后将使用" if changed else "选择本机文件夹后，点「保存」确认更改。")
         self.destination.setVisible(changed)
         self.destination.setText(str(folder / "history.json"))
         self.destination.setToolTip(self.destination.text())
         self.destination.setCursorPosition(0)
+
+    def update_clear_button(self):
+        # 清空成功会关闭设置窗口，避免丢掉尚未保存的修改。
+        changed = self.target != self.current or self.startup.currentData() != self.resume_on_start
+        self.clear_button.setEnabled(self.target is not None and not changed)
+        self.clear_button.setToolTip("请先保存或取消本页修改" if changed else "只清空当前保存位置中的所有对话")
 
     def clear_history(self):
         try:
@@ -123,12 +147,10 @@ class HistoryPage(QWidget):
         self.pet.clear_from_settings(self.window())
 
     def cancel(self):
-        # 选择文件夹仅更新本页，用户确认后才会写入。
+        # 下拉选择和位置预览都在保存时才写入。
         pass
 
-    def save(self):
-        if self.target == self.current:
-            return
+    def move_history(self):
         require_idle(self.pet)
         answer = QMessageBox.question(
             self, "确认更改聊天记录位置",
@@ -139,5 +161,24 @@ class HistoryPage(QWidget):
         )
         if answer != QMessageBox.Yes:
             return False
-        history_store.relocate(self.root, self.target)
+        path = history_store.relocate(self.root, self.target)
+        self.show_address(path)
+        self.select(path.parent)
         self.pet.bubbles.clear(reset_habits=True)
+        return True
+
+    def save(self):
+        # 先完成需要二次确认的迁移，若取消或迁移失败，启动选项不落盘。
+        moving = self.target is not None and self.target != self.current
+        if moving and not self.move_history():
+            return False
+        resume = self.startup.currentData()
+        if resume != self.resume_on_start:
+            try:
+                config.update_option(self.root, "history", "resume_on_start", resume)
+            except (ValueError, OSError) as error:
+                if not moving:
+                    raise
+                raise ValueError("聊天记录已切换到新位置。启动选项未保存，请检查设置文件后重试。") from error
+            self.resume_on_start = resume
+            self.update_clear_button()

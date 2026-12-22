@@ -121,6 +121,7 @@ def produce(home, source, device):
     if shutil.disk_usage(home).free < len(raw) * 12 + 128 * 1024**2:
         raise CoverError("本地语音盘剩余空间不足，请留出足够的成品保存空间。")
     progress(6, "正在分离人声和伴奏，长歌需要等一会儿")
+    split_at = time.monotonic()
     vocal, band = split(raw, home.parent / "runtime" / "song-reference")
     if np.max(np.abs(vocal)) < 1e-4 or np.mean(vocal**2) < .0002 * np.mean(raw**2):
         raise CoverError("这首歌里没有分出清晰的人声，试试有演唱的版本吧。")
@@ -130,8 +131,9 @@ def produce(home, source, device):
     del vocal
     progress(25, "发现叠唱，主唱和和声会分开唱" if parts.harmony is not None
              else "按单声部处理，保留原来的旋律")
+    vocals_at = time.monotonic()
     pacing = None
-    if device == "cuda":
+    if device == "cuda" and sys.platform == "win32":
         import gpu_pacing
         pacing = gpu_pacing.GpuPacer(target_changed)
     try:
@@ -142,8 +144,10 @@ def produce(home, source, device):
             pacing.close()
     progress(91, "正在合并人声、和声和原曲伴奏")
     import mix
+    timings = dict(prepare=split_at - started, separation=vocals_at - split_at, **singer.timings)
     report = dict(model_step=2000, model_sha256=fingerprint, diffusion_steps=singer.steps,
-                  device=device, parts=parts.info, segments=counts)
+                  device=device, parts=parts.info, segments=counts,
+                  stage_seconds={k: round(v, 3) for k, v in timings.items()})
     if pacing is not None:
         report["gpu_pacing"] = pacing.report()
     return mix.export(home, source.stem, band, lead, extra, parts.amount, report, progress, started)

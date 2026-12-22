@@ -5,7 +5,7 @@ import random
 import sys
 from contextlib import closing
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, QSize, QTimer, Qt
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QMovie, QPainter, QPen
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QStyle, QSystemTrayIcon, QWidget
@@ -27,10 +27,11 @@ from ui.settings.awareness import DesktopAwareness
 from ui.settings.appearance import MAXIMUM, install_size_control, sprite_height, valid_size
 from ui.settings.background import load_background
 from ui.settings.window import SettingsDialog
-from services import config, diagnostics, onboarding
+from services import cloud_cover, config, diagnostics, onboarding
 from ui.pet_ui import ChatPanel, FLAGS, MENU_STYLE
 from ui.pet_worker import ChatWorker
 from ui.cover_ui import CoverDialog
+from ui.song_chat import SongChat
 from ui.update_ui import UpdateController
 from ui.explore_controller import ExploreController
 from services.storage import DataSessionError, ASSETS, DATA_DIR, PET_SETTINGS, ROOT, data_session, save_json
@@ -180,6 +181,8 @@ class SideMenu(QMenu):
 
 
 class Pet(QWidget):
+    cloud_warning = Signal(str)
+
     def __init__(self, worker, settings=SETTINGS):
         super().__init__(None, FLAGS)
         self.setWindowTitle(NAME)
@@ -229,6 +232,7 @@ class Pet(QWidget):
         self.updater = UpdateController(self)
         self.explorer = ExploreController(self)
         self.cover_dialog = None
+        self.panel.dialogue.song_chat = SongChat(self)
         self.worker.ready.connect(self.ready)
         self.worker.connection_changed.connect(self.connection_changed)
         self.worker.playing.connect(self.play)
@@ -440,7 +444,7 @@ class Pet(QWidget):
         self.panel.raise_()
         self.panel.activateWindow()
         self.panel.entry.setFocus()
-        QTimer.singleShot(0, self.panel.show_latest)
+        QTimer.singleShot(0, self.panel, self.panel.show_latest)
 
     def toggle_panel(self):
         if self.panel.isVisible():
@@ -467,7 +471,7 @@ class Pet(QWidget):
         if self.proactive and connected:
             self.greeting_timer.start()
         action, self.first_action = self.first_action, None
-        if not action:
+        if not action and not self.panel.bubbles.count():
             self.panel.add("嘿，我来啦！")
         elif action == "local":
             self.panel.add("先在这儿陪你啦～ 想聊天的时候，在「设置 → 模型连接」里找我就好。")
@@ -553,6 +557,12 @@ class Pet(QWidget):
         self.panel.dialogue.dispatch(f"删除对话 {number}")
 
     def receive_page(self, name, data, keyword):
+        if name == "song_save_error":
+            self.notify("录音还在，卡片没能写入聊天记录。可以在「唱过的歌」里找。")
+            return
+        if name == "history_startup":
+            self.panel.restore_messages(data)
+            return
         if name == "session_removed":
             rows, records = data
             in_list = self.panel.sessions_view.isVisible()
@@ -747,10 +757,17 @@ class Pet(QWidget):
             return
         self.apply_rules(saved["initiative"])
 
-    def open_cover(self, request=""):
+    def cover_controls(self):
         if self.cover_dialog is None:
             self.cover_dialog = CoverDialog(self)
-        self.cover_dialog.present(request)
+            bar = self.panel.song_bar
+            self.cover_dialog.playback_changed.connect(bar.display)
+            bar.pause.clicked.connect(self.cover_dialog.toggle_pause)
+            bar.stop.clicked.connect(self.cover_dialog.stop_playback)
+        return self.cover_dialog
+
+    def open_cover(self, request=""):
+        self.cover_controls().present(request)
 
     def open_settings(self):
         self.worker.cancel_greeting()
@@ -835,7 +852,7 @@ class Pet(QWidget):
             menu.addAction(f"退出 {NAME}", QApplication.quit)
             return menu
         menu.addAction(f"和 {NAME} 聊天", self.show_panel)
-        menu.addAction("本地翻唱", lambda: self.open_cover())
+        menu.addAction("点歌翻唱", lambda: self.open_cover())
         outfits = SideMenu("切换形象", menu)
         for key, look in self.looks.items():
             if look.path is None:
@@ -991,5 +1008,7 @@ def run_desktop(app, server):
     app.screenRemoved.connect(lambda screen: pet.move_with_panel(pet.pos()))
     pet.show()
     pet.install_tray()
+    pet.cloud_warning.connect(pet.notify, Qt.QueuedConnection)
+    cloud_cover.recover_on_startup(pet.cloud_warning.emit)
     pet.start()
     return app.exec()

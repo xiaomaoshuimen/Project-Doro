@@ -33,6 +33,9 @@ class LocalRequestTests(unittest.TestCase):
                      "你觉得《夏天的风》好听吗", "唱《夏天的风》是谁的主意", "不许唱歌"):
             self.assertIsNone(cover.song_request(text), text)
         self.assertEqual(cover.song_request("本地翻唱"), "")
+        self.assertEqual(cover.song_request("点歌《夏天的风》"), "夏天的风")
+        self.assertEqual(cover.song_request("Doro，唱 ccMixter #60494"), "ccMixter #60494")
+        self.assertIsNone(cover.song_request("点歌《夏天的风》怎么样"))
 
     def test_dedicated_library(self):
         songs = self.home / "songs"

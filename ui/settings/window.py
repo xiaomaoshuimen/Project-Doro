@@ -15,7 +15,7 @@ from ui.settings.memory import MemoryPage
 # 标题、说明、图标名、页面。未来添加项目时在这里登记。
 MODULES = (
     ("聊天背景", "选择聊天窗口的背景图片", "image", BackgroundPage),
-    ("聊天记录", "更改保存位置或清空全部聊天记录", "folder", HistoryPage),
+    ("聊天记录", "设置启动时的对话、保存位置或清空记录", "folder", HistoryPage),
     ("长期记忆", "查找、修改或删除 Doro 记住的事情", "memory", MemoryPage),
     ("桌面感知", "判断忙闲，了解你的兴趣和临时需要", "awareness", AwarenessPage),
 )

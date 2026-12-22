@@ -87,6 +87,7 @@ def snapshot(target, version):
                                      "services/prices.json", "services/update_sources.json")]
     for folder in PROJECT:
         files.extend((ROOT / folder).rglob("*.py"))
+    files.extend(ROOT / "services/cloud_cover/remote" / file for file in ("run.sh", "setup.sh"))
     files.extend((ROOT / "tools/windows").glob("*.ps1"))
     files.append(ROOT / "tools/windows/Doro.iss")
     for name in ("config.json", "swing.webp", "doro-standing.png", "doro.png", "doro-four.ico", "swing.gif"):

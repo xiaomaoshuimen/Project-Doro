@@ -12,6 +12,13 @@ ENGINE = f"{GPU}_eng_3_engtype_compute 1"
 
 
 class WindowsLoadTests(unittest.TestCase):
+    def test_busy_time_uses_busiest_engine_and_rejects_counter_discontinuities(self):
+        before = {"a": 5_000_000, "b": 10}
+        self.assertEqual(win_load._running_delta(before, {"a": 7_500_000, "b": 1_000_010}), .25)
+        for current in ({"a": 8_000_000}, {"a": 1, "b": 20}, {"a": float("nan"), "b": 10}):
+            self.assertIsNone(win_load._running_delta(before, current))
+        self.assertIsNone(win_load._running_delta({}, {}))
+
     def test_adapter_by_own_dedicated_memory_only(self):
         memory = {f"pid_123_{GPU}": 1800, f"pid_12_{OTHER}": 0}
         self.assertIsNone(win_load._adapter(memory, 12))

@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 from threading import RLock
 from uuid import uuid4
 
-from memory.conversations import load_book
+from memory.conversations import load_book, save_song_card
 from services import storage
 
 LOCATION = "history_location.json"
@@ -48,6 +48,12 @@ def active_path(root):
         if path.is_symlink() or (selected and not path.is_file()):
             raise OSError("目前找不到原聊天记录，请检查保存目录和 history.json。")
         return path
+
+
+def save_song(root, book, session_id, card):
+    """和迁移记录共用锁，避免卡片写回已经移走的旧目录。"""
+    with _LOCK:
+        return save_song_card(active_path(root), book, session_id, card)
 
 
 def _read(path):

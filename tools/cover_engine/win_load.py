@@ -43,6 +43,16 @@ def _idle_seconds(now, last):
     return elapsed / 1000 if elapsed < 0x80000000 else None
 
 
+def _running_delta(previous, current):
+    """同一进程、同一适配器上最忙引擎的运行秒数。计数器变更时重新建立基线。"""
+    if not previous or previous.keys() != current.keys():
+        return None
+    ticks = [current[k] - v for k, v in previous.items()]
+    if any(not math.isfinite(t) or t < 0 for t in ticks):
+        return None
+    return max(ticks) / 10_000_000
+
+
 _DWORD, _HANDLE = ct.c_uint32, ct.c_void_p
 
 
@@ -71,6 +81,8 @@ class WindowsLoad:
             raise OSError("需要 Windows 性能计数器")
         self.pid = os.getpid()
         self.query = _HANDLE()
+        self._timer_query = _HANDLE()
+        self._previous = {}
         pdh = ct.WinDLL("pdh.dll", winmode=0x800)
         self._input = ct.WinDLL("user32.dll", winmode=0x800).GetLastInputInfo
         self._input.argtypes = [ct.POINTER(_Input)]
@@ -104,10 +116,31 @@ class WindowsLoad:
         except BaseException:
             self.close()
             raise
+        # 独立查询，频繁检查本进程时不重置整机负载的采样窗口。
+        try:
+            _check(open_query(None, 0, ct.byref(self._timer_query)))
+            self._timer = _HANDLE()
+            _check(add(self._timer_query, r"\GPU Engine(*)\Running Time", 0, ct.byref(self._timer)))
+        except OSError:
+            if self._timer_query.value:
+                self._close(self._timer_query)
+                self._timer_query = _HANDLE()
 
-    def _read(self, counter):
+    def running_seconds(self):
+        """两个同步点之间的本进程 GPU 工作量，不固定显卡型号或计算引擎编号。"""
+        previous, self._previous = self._previous, {}
+        if not self._timer_query.value or not self.adapter:
+            return None
+        _check(self._collect(self._timer_query))
+        prefix = f"pid_{self.pid}_{self.adapter}_eng_"
+        rows = self._read(self._timer, uncapped=True)
+        self._previous = {k: v for k, v in rows.items() if k.startswith(prefix)}
+        return _running_delta(previous, self._previous)
+
+    def _read(self, counter, *, uncapped=False):
         size, count = _DWORD(), _DWORD()
-        args = counter, 0x200, ct.byref(size), ct.byref(count)  # PDH_FMT_DOUBLE
+        fmt = 0x200 | (0x8000 if uncapped else 0)  # PDH_FMT_DOUBLE，累计运行时间不截断到 100
+        args = counter, fmt, ct.byref(size), ct.byref(count)
         status = self._get(*args, None)
         if status != 0x800007d2:  # PDH_MORE_DATA
             _check(status)
@@ -141,6 +174,9 @@ class WindowsLoad:
         return None if idle is None else (gpu, cpu, idle)
 
     def close(self):
+        if getattr(self, "_timer_query", None):
+            self._close(self._timer_query)
+            self._timer_query = _HANDLE()
         if self.query.value:
             self._close(self.query)
             self.query = _HANDLE()

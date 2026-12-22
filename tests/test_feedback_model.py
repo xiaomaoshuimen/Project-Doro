@@ -79,6 +79,73 @@ class FeedbackModelTests(unittest.TestCase):
         self.assertEqual(billing.load_stats()["cost"], "0.00006")
         self.assertNotIn(self.answer.content, billing.STATS_FILE.read_text(encoding="utf-8"))
 
+    def test_song_sharing_sends_only_the_fixed_fact_and_sanitized_mood(self):
+        private = ("smaller", "background", "私聊原文", "夏天的风", "秘密.wav", "https://example.org")
+        mood = {"好奇": 77, "开心": "私密资料", "音频": b"audio-data"}
+        for event, scope, line in (
+            ("song_ready", "一整首", "我想挨着你听完这首歌～"),
+            ("clip_ready", "一小段", "这几句我想偷偷唱给你听(〃▽〃)"),
+        ):
+            with self.subTest(event=event):
+                self.answer.content = line
+                self.assertEqual(self.ask(event, mood, private), line)
+                args = self.create.call_args.kwargs
+                prompt, fact = args["messages"]
+                for part in (personality.DEFAULT_STYLE, personality.CORE, "好奇", "第一人称", "心里话"):
+                    self.assertIn(part, prompt["content"])
+                self.assertIn(scope, fact["content"])
+                self.assertEqual(fact, {"role": "user", "content": feedback.SONG_FACTS[event] + "。"})
+                self.assertEqual(args["messages"], feedback._messages(event, {"好奇": 77}, ()))
+                for secret in (*private, feedback.FACTS["background"], "私密资料", "audio-data", str(self.root)):
+                    self.assertNotIn(secret, str(args))
+                self.assertEqual(args["max_tokens"], feedback.MAX_OUTPUT)
+                self.assertEqual(args["model"], self.price.call_args.args[1])
+                self.client.with_options.assert_called_with(max_retries=0, timeout=3)
+        self.assertEqual(self.allowance.call_count, 2)
+        self.assertEqual(self.create.call_count, 2)
+        self.assertEqual(billing.load_stats()["rounds"], 2)
+        self.assertEqual(billing.load_stats()["cost"], "0.00012")
+        _, fact = feedback._messages("larger", {}, ("clip_ready", "song_ready"))
+        self.assertEqual(fact["content"], "这次：" + feedback.FACTS["larger"] + "。")
+
+    def test_song_rejects_reports_inventions_and_wrong_scope_but_counts_usage(self):
+        line = "唱给你，我好开心呀！"
+        self.assertEqual(feedback._checked("song_ready", line), line)
+        invalid = [
+            ("song_ready", "我想唱给你的选段来啦！"),
+            ("clip_ready", "我想送你一整首歌。"),
+            ("song_ready", "我给你准备好啦！"),
+            ("clip_ready", "我给你唱歌的任务完成啦！"),
+            ("song_ready", "我给你播放这首歌啦。"),
+            ("clip_ready", "我想和你一起听《夏天的风》。"),
+            ("clip_ready", "我想唱夏天的风给你听。"),
+            ("song_ready", "我给你唱完啦！"),
+            ("song_ready", "我想和你一起听这段旋律。"),
+            ("clip_ready", "我想给你讲讲歌词。"),
+            ("song_ready", "我想你听了都感动哭了吧。"),
+            ("clip_ready", "我好开心，你笑了呢！"),
+            ("song_ready", "我想和你一起听过的那首。"),
+            ("clip_ready", "再来一首吗？"),
+            ("song_ready", "我想发给你 https://example.org"),
+        ]
+        for event, line in invalid:
+            with self.subTest(event=event, line=line):
+                self.answer.content = line
+                self.assertEqual(self.ask(event), "")
+        self.assertEqual(billing.load_stats()["rounds"], len(invalid))
+
+    def test_song_falls_back_without_retry_when_offline_limited_or_timed_out(self):
+        self.assertEqual(feedback.generate(None, self.root, "song_ready", {}, ()), "")
+        self.allowance.return_value = False
+        self.assertEqual(self.ask("clip_ready"), "")
+        self.client.with_options.assert_not_called()
+        self.allowance.return_value = True
+        self.create.side_effect = TimeoutError
+        self.assertEqual(self.ask("song_ready"), "")
+        self.create.assert_called_once()
+        self.client.with_options.assert_called_once_with(max_retries=0, timeout=3)
+        self.assertFalse(billing.STATS_FILE.exists())
+
     def test_all_supported_results_allow_original_language(self):
         examples = {
             "larger": "我又长高了一点耶！", "smaller": "嘿，我能躲进你口袋啦～",

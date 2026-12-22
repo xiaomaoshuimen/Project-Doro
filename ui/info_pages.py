@@ -199,7 +199,17 @@ class HistoryView(InfoPage):
         self.sessions.setIconSize(QSize(16, 16))
         self.sessions.setStyleSheet("QPushButton {color:#2259ad; background:#deecff; border-radius:15px;"
                                     "padding:8px 22px; font-size:13px;} QPushButton:hover {background:#c7e0ff;}")
-        self.layout().addWidget(self.sessions, 0, Qt.AlignHCenter)
+        self.songs = more_button("唱过的歌", self.toggle_songs)
+        self.songs.setIconSize(QSize(16, 16))
+        self.songs.setStyleSheet(self.sessions.styleSheet())
+        self.songs.setIcon(icon("music", "#2259ad"))
+        footer = QHBoxLayout()
+        footer.setAlignment(Qt.AlignCenter)
+        footer.addWidget(self.sessions)
+        footer.addWidget(self.songs)
+        self.layout().addLayout(footer)
+        self.in_songs = False
+        self.chat_records = []
 
     @property
     def memory_path(self):
@@ -228,17 +238,47 @@ class HistoryView(InfoPage):
         self.close_history_menu()
         self.close_remember_dialog()
         self.records = []
+        self.chat_records = []
         super().clear(keep=self.earlier)
 
     def display(self, records, keyword=""):
+        self.chat_records = records
+        self.render_records(records)
+
+    def toggle_songs(self):
+        if self.in_songs:
+            self.render_records(self.chat_records)
+            return
+        from services.song_recordings import catalog
+        # 普通历史从底部往前翻，成品库也保持最近一首在最下方。
+        self.render_records([dict(role="song", song=item, content=item["title"])
+                             for item in reversed(catalog())], songs=True)
+
+    def go_back(self):
+        if self.in_songs:
+            self.toggle_songs()
+        else:
+            super().go_back()
+
+    def render_records(self, records, *, songs=False):
         self.close_history_menu()
         self.close_remember_dialog()
+        self.records = []
+        super().clear(keep=self.earlier)
+        self.in_songs = songs
+        self.heading.setText("唱过的歌" if songs else "聊天记录")
+        self.songs.setText("返回记录" if songs else "唱过的歌")
+        self.songs.setIcon(icon("history" if songs else "music", "#2259ad"))
+        self.earlier.setText("查看更早的歌曲" if songs else "查看更早的消息")
+        self.earlier.hide()
         if records is None:
             self.show_empty("暂时无法读取聊天记录")
             return
         self.records = records
-        self.show_empty("" if records else "还没有聊天记录")
+        empty = "还没有可重听的本地录音" if songs else "还没有聊天记录"
+        self.show_empty("" if records else empty)
         self.start = len(records)
+        self.message_count = sum(record["role"] != "song" for record in records)
         if records:
             self.load_earlier()
 
@@ -311,11 +351,17 @@ class HistoryView(InfoPage):
         stop = self.start
         self.start = max(0, stop - self.PAGE)
         self.earlier.setVisible(self.start > 0)
+        self.message_count -= sum(row["role"] != "song" for row in self.records[self.start:stop])
+        number = self.message_count
         for i in range(self.start, stop):
             record = self.records[i]
             mine = record["role"] == "user"
-            bubble = Bubble(record["content"], mine, self.width() - 86)
-            bubble.setToolTip(f"第 {i + 1} 条消息")
+            if record["role"] == "song":
+                bubble = self.panel.dialogue.song_chat.restored_card(record["song"], history=True)
+            else:
+                number += 1
+                bubble = Bubble(record["content"], mine, self.width() - 86)
+                bubble.setToolTip(f"第 {number} 条消息")
             if mine:
                 bubble.menu_provider = lambda widget, point, rec=record: self.remember_menu(
                     widget, rec, point)

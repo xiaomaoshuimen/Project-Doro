@@ -218,6 +218,9 @@ class UpdateController(QObject):
 
     def _blocked(self):
         pet = self.pet
+        cover = getattr(pet, "cover_dialog", None)
+        if cover and (cover.busy or cover.playback_active):
+            return "歌曲还在准备、播放或暂停中，请在聊天窗或「点歌翻唱」里停止，或等歌曲结束。"
         if getattr(getattr(pet, "explorer", None), "player", None) is not None:
             return "正在看视频，请先在「随便逛逛」里结束观看。"
         panel, worker = pet.panel, pet.worker

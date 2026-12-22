@@ -1,5 +1,7 @@
 """把所有会话放在一个本地文件中。每轮有自己的位置，删除单条后另一条仍属于原来那一轮。"""
 import json
+import ntpath
+import re
 from copy import deepcopy
 
 from character.identity import NAME
@@ -109,6 +111,66 @@ def entries(session):
 
 def messages(book):
     return [{"role": role, "content": turn[role]} for turn, role in entries(current(book))]
+
+
+def _valid_song_card(card, next_pos):
+    """仅检查本地展示字段。文件归属和内容摘要在播放时由 song_recordings 复核。"""
+    if type(card) is not dict or card.keys() != {"id", "pos", "title", "detail", "ref"}:
+        return False
+    if (type(card["pos"]) is not int or not 0 <= card["pos"] <= next_pos
+            or type(card["id"]) is not str or not re.fullmatch("[0-9a-f]{32}", card["id"])):
+        return False
+    for field in ("title", "detail"):
+        value = card[field]
+        if type(value) is not str or len(value) > 256 or not value.isprintable():
+            return False
+    ref = card["ref"]
+    if not card["title"].strip() or type(ref) is not dict or ref.keys() != {"folder", "mp3", "sha256"}:
+        return False
+    for part in (ref["folder"], ref["mp3"]):
+        if (type(part) is not str or not 1 <= len(part) <= 255 or not part.isprintable()
+                or ntpath.basename(part) != part or ntpath.isreserved(part) or part in (".", "..")):
+            return False
+    return bool(ref["mp3"].endswith(".mp3") and type(ref["sha256"]) is str
+                and re.fullmatch("[0-9a-f]{64}", ref["sha256"]))
+
+
+def song_cards(session, next_pos):
+    """只读投影。旧版没有此字段，损坏的单张卡片也不影响读取普通聊天。"""
+    cards = session.get("song_cards")
+    if not isinstance(cards, list):
+        return []
+    return sorted((card for card in cards if _valid_song_card(card, next_pos)), key=lambda card: card["pos"])
+
+
+def save_song_card(path, book, session_id, card):
+    """按点歌时的会话和位置保存成品，不增加聊天轮数，也不改变当前会话。"""
+    if type(session_id) is not int or not _valid_song_card(card, book["next_pos"]):
+        return False
+    updated = deepcopy(book)
+    target = next((s for s in updated["sessions"] if s["id"] == session_id), None)
+    if target is None:
+        return False
+    cards = target.setdefault("song_cards", [])
+    if not isinstance(cards, list):
+        return False
+    for saved in cards:
+        if isinstance(saved, dict) and saved.get("id") == card["id"]:
+            return saved == card
+    cards.append(deepcopy(card))
+    return commit(path, book, updated)
+
+
+def display_records(book):
+    """仅用于展示。卡片锚定点歌时的 next_pos，排在同一位置的文字之前。"""
+    session = current(book)
+    cards = song_cards(session, book["next_pos"])
+    if not cards:
+        return messages(book)
+    rows = [(card["pos"], {"role": "song", "content": card["title"], "song": deepcopy(card)})
+            for card in cards]
+    rows.extend((turn["pos"], {"role": role, "content": turn[role]}) for turn, role in entries(session))
+    return [record for _, record in sorted(rows, key=lambda row: row[0])]
 
 
 def get_last_message(history):

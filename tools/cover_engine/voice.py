@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -123,7 +124,21 @@ def _verify(path: Path, digest: str) -> None:
             raise ValueError(f"本地音色文件校验失败，请检查 {path.name}。")
 
 
-def _load_model(run: Path, device: str, steps: int, *, pacing=None):
+def _decode_frames(end: int, config) -> int:
+    """只缩短已知局部卷积声码器的尾部。完整的音高、语义、扩散输入均保持不变。"""
+    full = WINDOW // HOP
+    if not (config and config.get("resblock") == "1"
+            and config.get("upsample_rates") == [8, 4, 2, 2, 2, 2]
+            and config.get("upsample_kernel_sizes") == [16, 8, 4, 4, 4, 4]
+            and config.get("resblock_kernel_sizes") == [3, 7, 11]
+            and config.get("resblock_dilation_sizes") == [[1, 3, 5]] * 3):
+        return full
+    # 末尾保留至少 64 帧（约 0.74 秒）供卷积、抗混叠和双向滤波使用。
+    needed = (end + HOP - 1) // HOP + 64
+    return next((n for n in (448, 896) if needed <= n), full)
+
+
+def _load_model(run: Path, device: str, steps: int, *, pacing=None, timings):
     """在独立的语音进程内加载一次权重和参考音，主唱及和声共用。"""
     checkpoint = run / "Doro-SVC-2000.pth"
     reference = run / "reference.wav"
@@ -177,31 +192,48 @@ def _load_model(run: Path, device: str, steps: int, *, pacing=None):
             pacing.begin_window()
         wave = torch.from_numpy(x).to(device)[None]
         short = torchaudio.functional.resample(wave, RATE, 16_000)
-        spec = mel(wave)
+        # 源音频只需要帧数。当前 center=False 的对称填充恰好补到 n_fft - hop。
+        direct = (params.get("center") is False
+                  and (params["n_fft"] - HOP) % 2 == 0)
+        spec = mel(wave) if target or not direct else None
         f0 = pitch(short[0], thred=.03)
         if not target:
             f0 = correct_f0(f0)
-        lengths = torch.tensor([spec.size(2)], device=device)
+        frames = len(x) // HOP if spec is None else spec.size(2)
+        lengths = torch.tensor([frames], device=device)
         cond = model.length_regulator(semantic(short), ylens=lengths, n_quantizers=3,
                                       f0=torch.from_numpy(f0).to(device)[None])[0]
         return cond, spec, short
 
     # 与 Seed-VC 的固定调高、单窗口推理一致。缓存不随歌曲改变的参考条件。
+    t = time.monotonic()
     with torch.no_grad():
         prompt, ref_mel, short = condition(ref, target=True)
         features = torchaudio.compliance.kaldi.fbank(
             short, num_mel_bins=80, dither=0, sample_frequency=16_000)
         style = speaker((features - features.mean(0, keepdim=True))[None])
+    timings["reference"] = time.monotonic() - t
+    config = getattr(vocoder, "h", None)
 
     @torch.no_grad()
-    def render(x, seed):
+    def render(x, seed, end):
+        t0 = time.monotonic()
         torch.manual_seed(seed)
         source = condition(x)[0]
+        t1 = time.monotonic()
         combined = torch.cat([prompt, source], dim=1)
         lengths = torch.tensor([combined.size(1)], device=device)
         result = model.cfm.inference(combined, lengths, ref_mel, style, None, steps,
                                      inference_cfg_rate=.7)
-        return vocoder(result[:, :, ref_mel.size(-1):].float()).flatten().cpu().numpy()
+        t2 = time.monotonic()
+        frames = _decode_frames(end, config)
+        offset = ref_mel.size(-1)
+        spectrogram = result[:, :, offset:offset + frames].float().contiguous()
+        audio = vocoder(spectrogram).flatten().cpu().numpy()
+        for key, value in (("conditioning", t1 - t0), ("diffusion", t2 - t1),
+                           ("vocoder", time.monotonic() - t2)):
+            timings[key] = timings.get(key, 0.) + value
+        return audio, frames * HOP
 
     return render
 
@@ -216,6 +248,7 @@ class Singer:
         self.device = device
         self.steps = steps
         self.pacing = pacing if device == "cuda" else None
+        self.timings = {}
         self._render = None
 
     def sing(self, audio: np.ndarray, progress: Callable[[int, int], None],
@@ -231,7 +264,10 @@ class Singer:
             return result
         if self._render is None:
             kwargs = {"pacing": self.pacing} if self.pacing is not None else {}
-            self._render = _load_model(self.run, self.device, self.steps, **kwargs)
+            started = time.monotonic()
+            self._render = _load_model(self.run, self.device, self.steps,
+                                       timings=self.timings, **kwargs)
+            self.timings["model_load"] = time.monotonic() - started - self.timings.get("reference", 0.)
         highpass = signal.butter(2, 75, fs=RATE, btype="highpass", output="sos")
         peak = np.max(np.abs(audio))
         cross = np.sin(np.linspace(0, np.pi / 2, 2 * OVERLAP)) ** 2
@@ -245,8 +281,8 @@ class Singer:
             a, b = max(0, origin), min(len(audio), origin + WINDOW)
             chunk[a - origin:b - origin] = audio[a:b]
             x = signal.sosfiltfilt(highpass, chunk).astype(np.float32) * (.78 / peak)
-            raw = self._render(x, seed + i)
-            if (raw.ndim != 1 or abs(len(raw) - WINDOW) > 2 * HOP
+            raw, expected = self._render(x, seed + i, hi - origin)
+            if (raw.ndim != 1 or len(raw) < hi - origin or abs(len(raw) - expected) > 2 * HOP
                     or not np.isfinite(raw).all() or np.max(np.abs(raw)) < 1e-5):
                 raise RuntimeError(f"第 {i + 1} 段歌声生成不完整。")
             y = signal.sosfiltfilt(highpass, raw)[lo - origin:hi - origin].astype(np.float32)

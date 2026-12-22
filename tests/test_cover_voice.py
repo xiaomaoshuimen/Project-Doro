@@ -68,17 +68,18 @@ class SingerTests(unittest.TestCase):
         song = _tone(29.127)
         calls = []
 
-        def fake_render(window, seed):
+        def fake_render(window, seed, end):
             calls.append(seed)
             self.assertEqual(window.shape, (voice.WINDOW,))
             self.assertEqual(window.dtype, np.float32)
-            return window * (1 if seed % 2 else .2)
+            return window * (1 if seed % 2 else .2), voice.WINDOW
 
         with patch.object(voice, "_load_model", return_value=fake_render) as load:
             out = self.singer.sing(song, self.progress, seed=41)
             self.assertEqual(self.events, [(0, 3), (1, 3), (2, 3), (3, 3)])
             self.singer.sing(song[:voice.RATE], self.progress, seed=65)
-            load.assert_called_once_with(self.singer.run, self.singer.device, 15)
+            load.assert_called_once_with(self.singer.run, self.singer.device, 15,
+                                         timings=self.singer.timings)
         self.assertEqual(calls, [41, 42, 43, 65])
         self.assertEqual(out.shape, song.shape)
         self.assertEqual(out.dtype, np.float32)
@@ -94,7 +95,7 @@ class SingerTests(unittest.TestCase):
         song = np.zeros(voice.RATE * 42 + 13, np.float32)
         song[voice.RATE:2 * voice.RATE] = _tone(1)
         song[-voice.RATE:] = _tone(1)
-        self.singer._render = lambda x, seed: x
+        self.singer._render = lambda x, seed, end: (x, voice.WINDOW)
         out = self.singer.sing(song, self.progress)
         self.assertEqual(self.events, [(0, 2), (1, 2), (2, 2)])
         self.assertEqual(len(out), len(song))
@@ -104,7 +105,7 @@ class SingerTests(unittest.TestCase):
 
     def test_silence_gate_suppresses_spurious_sound(self):
         song = np.r_[_tone(2), np.zeros(voice.RATE), _tone(2)]
-        self.singer._render = lambda x, seed: x + .03
+        self.singer._render = lambda x, seed, end: (x + .03, voice.WINDOW)
         out = self.singer.sing(song, self.progress)
         self.assertFalse(out[round(2.3 * voice.RATE):round(2.7 * voice.RATE)].any())
 
@@ -112,7 +113,29 @@ class SingerTests(unittest.TestCase):
         for invalid in (np.zeros((25, 2)), np.array([np.nan])):
             with self.assertRaises(ValueError):
                 self.singer.sing(invalid, self.progress)
-        self.singer._render = lambda x, seed: x[:-2048]
+        self.singer._render = lambda x, seed, end: (x[:-2048], voice.WINDOW)
+        with self.assertRaises(RuntimeError):
+            self.singer.sing(_tone(1), self.progress)
+
+    def test_only_shortens_unused_vocoder_tail_and_keeps_context(self):
+        config = dict(resblock="1", upsample_rates=[8, 4, 2, 2, 2, 2],
+                      upsample_kernel_sizes=[16, 8, 4, 4, 4, 4],
+                      resblock_kernel_sizes=[3, 7, 11], resblock_dilation_sizes=[[1, 3, 5]] * 3)
+        for end, n in ((384 * 512, 448), (384 * 512 + 1, 896), (832 * 512, 896),
+                       (832 * 512 + 1, 1344), (voice.WINDOW - 5, 1344)):
+            self.assertEqual(voice._decode_frames(end, config), n)
+        self.assertEqual(voice._decode_frames(512, None), 1344)
+        self.assertEqual(voice._decode_frames(512, config | {"resblock": "2"}), 1344)
+
+        def render(x, seed, end):
+            n = voice._decode_frames(end, config) * voice.HOP
+            return x[:n], n
+        self.singer._render = render
+        song = _tone(21)
+        out = self.singer.sing(song, self.progress)
+        self.assertEqual(len(out), len(song))
+        self.assertGreater(np.corrcoef(song, out)[0, 1], .999)
+        self.singer._render = lambda x, seed, end: (x[:end-1], end)
         with self.assertRaises(RuntimeError):
             self.singer.sing(_tone(1), self.progress)
 

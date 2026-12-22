@@ -10,7 +10,8 @@ from openai import APIConnectionError, APIStatusError
 
 from services.billing import record_usage
 from memory import impressions, lifecycle
-from memory.conversations import append_turn, commit, current, flatten, load_book, messages, recent_turns
+from memory.conversations import (append_turn, commit, current, flatten, load_book, messages,
+                                  new_session, recent_turns)
 from character import emotions, expression, growth, interests, needs, personality, thoughts
 from character.identity import NAME
 from core.initiative import latest_turn
@@ -35,10 +36,11 @@ HISTORY_FILE = storage.DATA_DIR / storage.HISTORY
 
 
 def chat(client, *, show_help=True, online_time=False, greeting=None, on_connection=None,
-         contact=None, on_sync_result=None):
+         contact=None, on_sync_result=None, on_history=None):
     root = HISTORY_FILE.parent
     try:
-        book = load_book(active_path(root))
+        path = active_path(root)
+        book = load_book(path)
     except (OSError, ValueError, RecursionError) as error:
         diagnostics.record("history", error)
         say(f"{NAME}：无法读取 history.json，原文件已保留。已暂停聊天和记录操作，仍可查看时间、设置和运行诊断。")
@@ -56,12 +58,27 @@ def chat(client, *, show_help=True, online_time=False, greeting=None, on_connect
                      sync_settings=settings["time"], on_sync_result=on_sync_result) as session:
         if session.warning:
             say(session.warning)
+        # 桌宠真正启动时只执行一次。收起聊天窗、重新连接和命令行不触发。
+        if on_history and book is not None and not settings["history"]["resume_on_start"]:
+            active = current(book)
+            if active["turns"] or active.get("song_cards"):
+                updated = deepcopy(book)
+                new_session(updated)
+                if commit(path, book, updated):
+                    session.reset_streak()
+                    thoughts.clear(root)
+                else:
+                    # 选择了新对话时，不能在保存失败后悄悄展示或续写旧对话。
+                    say("未能新建对话，已保留原记录。请检查保存位置后重启。")
+                    book = None
         link = Connection(client, root, on_connection, automatic=online_time)
         if book is None:
             link.reason = "history"
         if on_connection:
             on_connection(link, "")
         try:
+            if on_history and book is not None:
+                on_history(root, book)
             chat_loop(link, book, session, show_help, greeting)
         finally:
             link.close()

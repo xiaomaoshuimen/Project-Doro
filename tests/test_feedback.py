@@ -16,6 +16,44 @@ class FeedbackTests(unittest.TestCase):
         self.now = Mock(return_value=0)
         self.feedback = Feedback(monotonic=self.now, rng=random.Random(12))
 
+    def test_song_lines_remember_each_scope_and_space_out_faces(self):
+        previous = {}
+        last_face = -4
+        for i in range(150):
+            clip = bool(i % 2)
+            line = self.feedback.song_line(clip=clip)
+            self.assertTrue(line)
+            self.assertLessEqual(len(line), 24)
+            self.assertNotRegex(line, r"准备好啦|\n|[?？]")
+            wording = line.split(" (")[0].rstrip("。")
+            self.assertNotEqual(wording, previous.get(clip))
+            previous[clip] = wording
+            if "(" in line:
+                self.assertGreater(i - last_face, 3)
+                last_face = i
+        self.assertGreaterEqual(last_face, 0)
+
+    def test_song_tone_follows_mood_without_affecting_operation_feedback(self):
+        rng = Mock()
+        rng.choice.side_effect = lambda options: options[-1]
+        rng.random.return_value = 0
+        for clip in (True, False):
+            feedback = Feedback(monotonic=self.now, rng=rng)
+            quiet = feedback.song_line({"害羞": 24, "开心": 80}, clip=clip)
+            lively = feedback.song_line({"开心": 80}, clip=clip)
+            self.assertIn("〃", quiet)
+            self.assertNotIn("！", quiet)
+            self.assertIn("！", lively)
+            self.assertNotIn("(", lively)
+            self.now.assert_not_called()
+            first = feedback.plan("appearance")
+            self.assertEqual(first.recent, ())
+            self.assertIn("(", first.fallback)
+            self.assertTrue(feedback.song_line(clip=clip))
+            self.assertIsNone(feedback.plan("larger"))
+            self.assertEqual(feedback.observe("motion_on"), ("appearance", "larger"))
+            self.now.reset_mock()
+
     def test_every_manual_result_is_distinct_even_during_cooldown(self):
         self.assertTrue(self.feedback.plan("larger"))
         results = {}

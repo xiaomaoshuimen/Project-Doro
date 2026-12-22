@@ -5,10 +5,10 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QLineEdit
 
 from character import emotions
-from character.feedback import Feedback
+from character.feedback import Feedback, Plan
 from character.personality import PROFILE_COMMANDS
 from core import turns
-from services import cover
+from services import song_requests
 from time_system.network_clock import beijing_now
 
 
@@ -43,6 +43,7 @@ class Dialogue(QObject):
     def __init__(self, panel):
         super().__init__(panel)
         self.panel = panel
+        self.song_chat = None
         self.messages = []
         self.current = ""     # 唯一已经交给聊天线程、等待完成的输入
         self.current_items = []
@@ -186,11 +187,7 @@ class Dialogue(QObject):
             self.end_playback(pause=action == "pause")
 
     def open_cover(self, text):
-        request = cover.song_request(text)
-        if request is None:
-            return False
-        self.panel.cover_requested.emit(request)
-        return True
+        return self.song_chat is not None and self.song_chat.handle(text)
 
     def command(self, text):
         if self.open_cover(text):
@@ -357,7 +354,11 @@ class Dialogue(QObject):
         clean = text.strip()
         if not clean:
             return False, "消息不能为空"
-        if turns.is_local(clean) or cover.song_request(clean) is not None:
+        try:
+            song = song_requests.parse(clean)
+        except ValueError as exc:
+            return False, str(exc)
+        if turns.is_local(clean) or song is not None:
             return False, "不能改成指令，原句已保留"
         item = self.editing
         item.text = clean
@@ -439,6 +440,7 @@ class OperationReplies(QObject):
         self.policy = Feedback()
         self.waiting = ""
         self.pending = None
+        self.song_target = None
         self.last_line = {}
         self.settle = QTimer(self)
         self.settle.setSingleShot(True)
@@ -465,6 +467,9 @@ class OperationReplies(QObject):
             self.settle.stop()
         if self.pending and not self.pending.event.startswith("sync_"):
             self.pet.worker.feedback_cancel.set()
+            if self.song_target is not None:
+                self._finish(self.pending, "")
+                return
             self.pending = None
             self.deadline.stop()
 
@@ -491,6 +496,30 @@ class OperationReplies(QObject):
         event, self.waiting = self.waiting, ""
         if event:
             self._decide(event)
+
+    def song_ready(self, card, *, clip, cached):
+        """卡片先播放，短句走原有的异步操作回应，不传入歌名、文件或聊天记录。"""
+        if self.pet.worker.closing.is_set():
+            return
+        root = self.pet.settings.parent
+        mood = emotions.load_mood(root, beijing_now())
+        fallback = self.policy.song_line(mood, clip=clip)
+        if cached or self.pending or self.waiting or self.dialogue.sync_pending:
+            self.dialogue.song_chat.say(fallback)
+            return
+        plan = Plan("clip_ready" if clip else "song_ready", fallback, ())
+        self.pending = plan
+        self.song_target = card
+        if self.pet.worker.request_feedback(root, plan, mood):
+            self.deadline.start(3500)
+        else:
+            self._finish(plan, "")
+
+    def forget_song(self, card):
+        if card is not None and self.song_target is card:
+            self.pet.worker.feedback_cancel.set()
+            self.deadline.stop()
+            self.pending = self.song_target = None
 
     def _decide(self, event):
         root = self.pet.settings.parent
@@ -519,6 +548,15 @@ class OperationReplies(QObject):
             return
         self.pending = None
         self.deadline.stop()
+        if self.song_target is not None:
+            target, self.song_target = self.song_target, None
+            chat = self.dialogue.song_chat
+            if chat and chat.card is target and chat.attached:
+                if not line or line == self.last_line.get(plan.event):
+                    line = plan.fallback
+                self.last_line[plan.event] = line
+                chat.say(line)
+            return
         panel = self.pet.panel
         manual = plan.event.startswith("sync_")
         in_chat = manual and self.dialogue.sync_pending
@@ -539,4 +577,5 @@ class OperationReplies(QObject):
         self.settle.stop()
         self.deadline.stop()
         self.pending = None
+        self.song_target = None
         self.waiting = ""

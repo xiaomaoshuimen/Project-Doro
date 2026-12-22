@@ -1,12 +1,18 @@
 """一个桌宠对应一个聊天循环。用队列收输入，用 Qt 信号把输出交回界面线程。"""
 from dataclasses import dataclass, field
-from queue import Queue
+from queue import Empty, Queue
 from threading import Event, Thread
 from time import monotonic
 
 from character.identity import NAME
 from services import diagnostics
 from PySide6.QtCore import QObject, Signal
+
+
+@dataclass(frozen=True)
+class SongSave:
+    anchor: tuple
+    card: dict
 
 
 @dataclass
@@ -35,6 +41,10 @@ class ChatWorker(QObject):
     def __init__(self):
         super().__init__()
         self.inbox = Queue()
+        self.song_anchor = None
+        self._book = None
+        self._cleared = {}
+        self._deferred_songs = []
         self.closing = Event()
         self.lines = []
         self.thread = None
@@ -147,9 +157,55 @@ class ChatWorker(QObject):
         self.lines.clear()
         return text.removeprefix(f"{NAME}：").lstrip()
 
+    def bind_history(self, root, book):
+        from memory.conversations import display_records
+        self._history_root, self._book = root, book
+        self._anchor()
+        records = display_records(book)
+        if records:
+            self.page_ready.emit("history_startup", records[-80:], "")
+
+    def _anchor(self):
+        if self._book is not None:
+            session = self._book["active"]
+            self.song_anchor = session, self._book["next_pos"], self._cleared.get(session, 0)
+
+    def history_cleared(self, session):
+        self._cleared[session] = self._cleared.get(session, 0) + 1
+
+    def save_song(self, anchor, card):
+        # 主线程只投递。和正常聊天共用同一个 book、同一条写入队列。
+        if anchor is not None and not self.closing.is_set():
+            self.inbox.put(SongSave(anchor, dict(card, pos=anchor[1])))
+
+    def _save_song(self, job):
+        from services import history_store
+        session, _, generation = job.anchor
+        if (self._book is None or generation != self._cleared.get(session, 0)
+                or not any(s["id"] == session for s in self._book["sessions"])):
+            return
+        before = len(self.lines)
+        try:
+            saved = history_store.save_song(self._history_root, self._book, session, job.card)
+        except (OSError, ValueError, RecursionError) as error:
+            diagnostics.record("history_save", error)
+            saved = False
+        # commit 的提示属于这次后台操作，不能混入下一句聊天。
+        del self.lines[before:]
+        if not saved and not self.closing.is_set():
+            self.page_ready.emit("song_save_error", None, "")
+
+    def _flush_songs(self):
+        for job in self._deferred_songs:
+            self._save_song(job)
+        self._deferred_songs.clear()
+
     def read(self, confirmation):
         if self.closing.is_set():
             raise EOFError
+        if not confirmation:
+            self._flush_songs()
+            self._anchor()
         output = self.take_output()
         if confirmation:
             self.confirm.emit(output)
@@ -158,7 +214,12 @@ class ChatWorker(QObject):
             self.ready.emit(output, self.connected)
         else:
             self.answered.emit(output)
-        value = self.inbox.get()
+        while isinstance(value := self.inbox.get(), SongSave):
+            # 二次确认期间尚有未提交的删除预览，等操作完成再保存。
+            if confirmation:
+                self._deferred_songs.append(value)
+            else:
+                self._save_song(value)
         if value is None or self.closing.is_set():
             raise EOFError
         if not confirmation:
@@ -184,6 +245,7 @@ class ChatWorker(QObject):
         channel.reply = self.deliver
         channel.page = self.page_ready.emit
         channel.read = self.read
+        channel.history_cleared = self.history_cleared
         problem = ""
         try:
             from core.chat import chat, chat_client
@@ -193,7 +255,8 @@ class ChatWorker(QObject):
                 try:
                     chat(client, show_help=False, online_time=True, greeting=self.take_greeting,
                          contact=lambda: self.contact and self.connected and monotonic() >= self.busy_until,
-                         on_connection=self.update_connection, on_sync_result=self.operation_result.emit)
+                         on_connection=self.update_connection, on_sync_result=self.operation_result.emit,
+                         on_history=self.bind_history)
                 finally:
                     self.cancel_greeting()
                     self.client = None
@@ -204,5 +267,14 @@ class ChatWorker(QObject):
             diagnostics.record("worker", error)
             problem = f"聊天暂时中断（{type(error).__name__}），请退出 {NAME} 后重新打开。"
         finally:
+            # 正在收尾的回复和立即退出可能让聊天循环来不及再次读取队列。
+            self._flush_songs()
+            while True:
+                try:
+                    item = self.inbox.get_nowait()
+                except Empty:
+                    break
+                if isinstance(item, SongSave):
+                    self._save_song(item)
             if not self.closing.is_set():
                 self.stopped.emit(problem)

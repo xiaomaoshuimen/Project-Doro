@@ -6,7 +6,7 @@ from services.billing import show_stats, stats_snapshot
 from memory.calendar_index import snapshot as calendar_snapshot
 from memory.chat_commands import handle_chat_command, label, session_rows
 from memory import lifecycle, topics
-from memory.conversations import current, get_last_message, load_book, messages, recent_turns
+from memory.conversations import current, display_records, get_last_message, load_book, messages, recent_turns
 from character import emotions, growth, interests, needs, thoughts, reflection
 from character.identity import NAME
 from core.interaction import channel, say
@@ -27,11 +27,11 @@ CHAT_HELP = {
         {"title": "回到旧对话",
          "text": "打开「对话列表」，点选要继续的对话。右键点击某段对话可单独删除。"},
         {"title": "删除消息",
-         "text": "在「聊天记录」里把鼠标停在气泡上查看编号。输入「删除消息 3」可删除第 3 条。"},
+         "text": "在「聊天记录」里把鼠标停在文字气泡上查看编号。输入「删除消息 3」可删除第 3 条。歌曲卡片不占编号。"},
         {"title": "按轮删除",
-         "text": "输入「删除最近 2 轮」可移除当前对话的最后两轮。只剩一条消息也算一轮。"},
+         "text": "输入「删除最近 2 轮」可移除最后两轮文字对话，保留歌曲卡片。只剩一条消息也算一轮。"},
         {"title": "清空记录",
-         "text": "「清空当前对话」只清空这一段。「清空全部聊天记录」会删除所有对话并新建一个空对话。"},
+         "text": "「清空当前对话」只清空这一段。「清空全部聊天记录」会删除所有对话并新建一个空对话。清空会移除歌曲卡片，保留录音文件。"},
     ],
 }
 
@@ -89,6 +89,8 @@ def show_settings(root):
     rules = values["initiative"]
     clock = values["time"]
     say(f"{NAME}：已保存的设置")
+    startup = "继续上次对话" if values["history"]["resume_on_start"] else "新建对话"
+    say(f"桌宠启动时　{startup}")
     say(f"聊天模型　{model['name']} · 最近 {model['context_turns']} 轮 · "
         f"超时 {model['timeout']} 秒 · 重试 {model['max_retries']} 次")
     say(f"主动聊天　{'开' if rules['enabled'] else '关'} · 间隔至少 {rules['min_interval_hours']} 小时 · "
@@ -206,7 +208,7 @@ def show_page(query, book, root, history_file=None):
     elif book is None:
         data = None
     elif name == "history":
-        data = messages(book)
+        data = display_records(book)
     else:
         data = session_rows(book)
     channel.page(name, data, keyword)
