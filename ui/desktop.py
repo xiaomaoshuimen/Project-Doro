@@ -30,6 +30,7 @@ from ui.settings.window import SettingsDialog
 from services import config, diagnostics, onboarding
 from ui.pet_ui import ChatPanel, FLAGS, MENU_STYLE
 from ui.pet_worker import ChatWorker
+from ui.cover_ui import CoverDialog
 from ui.update_ui import UpdateController
 from ui.explore_controller import ExploreController
 from services.storage import DataSessionError, ASSETS, DATA_DIR, PET_SETTINGS, ROOT, data_session, save_json
@@ -227,6 +228,7 @@ class Pet(QWidget):
         self.bubbles = BubbleFlow(self)
         self.updater = UpdateController(self)
         self.explorer = ExploreController(self)
+        self.cover_dialog = None
         self.worker.ready.connect(self.ready)
         self.worker.connection_changed.connect(self.connection_changed)
         self.worker.playing.connect(self.play)
@@ -247,6 +249,7 @@ class Pet(QWidget):
         self.panel.profile_requested.connect(self.open_profile)
         self.panel.diagnostics_requested.connect(self.open_diagnostics)
         self.panel.settings_requested.connect(self.open_settings)
+        self.panel.cover_requested.connect(self.open_cover)
         self.set_size(options.get("size"), save=False)
         xy = [options.get("x"), options.get("y")]
         if all(type(i) is int and abs(i) < 1000000 for i in xy) and QGuiApplication.screenAt(QPoint(*xy)):
@@ -744,6 +747,11 @@ class Pet(QWidget):
             return
         self.apply_rules(saved["initiative"])
 
+    def open_cover(self, request=""):
+        if self.cover_dialog is None:
+            self.cover_dialog = CoverDialog(self)
+        self.cover_dialog.present(request)
+
     def open_settings(self):
         self.worker.cancel_greeting()
         # 设置可以从桌宠右键菜单打开，关闭旧快照，避免继续显示已删除的记忆。
@@ -827,6 +835,7 @@ class Pet(QWidget):
             menu.addAction(f"退出 {NAME}", QApplication.quit)
             return menu
         menu.addAction(f"和 {NAME} 聊天", self.show_panel)
+        menu.addAction("本地翻唱", lambda: self.open_cover())
         outfits = SideMenu("切换形象", menu)
         for key, look in self.looks.items():
             if look.path is None:
@@ -907,6 +916,8 @@ class Pet(QWidget):
     def shutdown(self):
         self.dialogs.stop()
         self.explorer.stop()
+        if self.cover_dialog is not None:
+            self.cover_dialog.stop()
         self.updater.stop()
         if self.intro is not None:
             self.intro.reject()

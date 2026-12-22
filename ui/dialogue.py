@@ -8,6 +8,7 @@ from character import emotions
 from character.feedback import Feedback
 from character.personality import PROFILE_COMMANDS
 from core import turns
+from services import cover
 from time_system.network_clock import beijing_now
 
 
@@ -184,7 +185,16 @@ class Dialogue(QObject):
         if self.playing:
             self.end_playback(pause=action == "pause")
 
+    def open_cover(self, text):
+        request = cover.song_request(text)
+        if request is None:
+            return False
+        self.panel.cover_requested.emit(request)
+        return True
+
     def command(self, text):
+        if self.open_cover(text):
+            return True
         if self.sync_pending and turns.time_query(text) == "同步时间":
             return True  # 已经在核对，复用这一次的结果。
         if text in PROFILE_COMMANDS:
@@ -233,6 +243,8 @@ class Dialogue(QObject):
         if not text:
             self.flush()
             return False
+        if self.open_cover(text):
+            return True
         action = turns.control(text)
         if action in ("pause", "drop"):
             cancelled_batch = bool(self.messages)
@@ -345,7 +357,7 @@ class Dialogue(QObject):
         clean = text.strip()
         if not clean:
             return False, "消息不能为空"
-        if turns.is_local(clean):
+        if turns.is_local(clean) or cover.song_request(clean) is not None:
             return False, "不能改成指令，原句已保留"
         item = self.editing
         item.text = clean

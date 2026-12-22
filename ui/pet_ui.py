@@ -77,6 +77,7 @@ class ChatPanel(QWidget):
     diagnostics_requested = Signal()
     settings_requested = Signal()
     explore_requested = Signal()
+    cover_requested = Signal(str)
 
     def __init__(self, sprite, crop):
         super().__init__(None, FLAGS)

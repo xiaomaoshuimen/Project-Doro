@@ -7,6 +7,8 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButt
 
 
 SHAPES = {
+    "music": '<path d="M9 18V6l11-3v12M9 10l11-3"/><ellipse cx="6" cy="18" rx="3" ry="2.5"/>'
+             '<ellipse cx="17" cy="15" rx="3" ry="2.5"/>',
     "list": '<path d="M4 6h.1M4 12h.1M4 18h.1M9 6h11M9 12h11M9 18h11"/>',
     "back": '<path d="M15 5 8 12l7 7"/>',
     "more": '<path d="M5 12h.2 M12 12h.2 M19 12h.2" stroke-width="3.5"/>',
