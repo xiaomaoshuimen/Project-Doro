@@ -48,7 +48,8 @@ MEMORY_HELP = {
 
 DETAIL_PAGES = {
     "查看兴趣": "interests", "查看话题": "topics", "查看价格": "prices",
-    "情绪详情": "mood", "对话帮助": "chat_help", "记忆帮助": "memory_help",
+    "情绪详情": "mood", "查看直觉": "intuition", "查看音乐审美": "music_taste",
+    "对话帮助": "chat_help", "记忆帮助": "memory_help",
 }
 
 

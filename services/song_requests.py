@@ -209,6 +209,27 @@ def parse(text: str) -> Order | None:
     """普通对话返回 None，缺少歌名返回空标题，时间无效则提示修改。"""
     text = text.strip()
     plain = _ADDRESS.sub("", text.rstrip("。？！!?～~ "))
+    if plain in ("我的曲库", "查看曲库"):
+        return Order("我的曲库", search_only=True, provider="library_summary")
+    if match := re.fullmatch(rf"{_PLEASE}(查曲库|(?:Jamendo|HIFIVE|音加加)\s*搜歌)\s*[：:]?\s*(.*)", plain, re.I):
+        body = match[2].strip()
+        title = quoted[1].strip() if (quoted := _TITLE.fullmatch(body)) else body
+        if not _valid(title):
+            raise ValueError("请只输入歌名，例如「查曲库 浪人琵琶」。")
+        command = match[1].lower()
+        provider = "library" if command == "查曲库" else "jamendo" if command.startswith("jamendo") else "hifive"
+        if provider == "library" and not quoted and " - " in title:
+            artist, _, name = title.rpartition(" - ")
+            if not _valid(artist.strip()) or not _valid(name.strip()):
+                raise ValueError("可以输入「查曲库 歌手 - 歌名」。")
+            return Order(name.strip(), artist=artist.strip(), search_only=True, provider=provider)
+        return Order(title, search_only=True, provider=provider)
+    if by_line := re.fullmatch(rf"{_PLEASE}(?:按|用|根据)(?:这句|一句)?歌词(?:搜|找)歌(?:曲)?\s*[：:]?\s*(.*)", plain):
+        phrase = by_line[1].strip().strip('「」“”"').strip()
+        if (not phrase.isprintable() or not 3 <= sum(c.isalnum() for c in phrase) <= 160
+                or len(phrase) > 160 or "://" in phrase):
+            raise ValueError("告诉我至少三个字的歌词吧，比如「按歌词找歌 我学着」。")
+        return Order("本地歌词", clip=Clip("lyric", lyric=phrase), search_only=True, provider="local_lyrics")
     if query := _netease(text, plain):
         return query
     if re.search(r"https://(?:(?:www|v)\.)?(?:ies)?douyin\.com/", text, re.I):

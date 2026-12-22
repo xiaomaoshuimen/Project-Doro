@@ -62,6 +62,45 @@ class SongPlayerTests(unittest.TestCase):
         self.player.stop()
         self.assertFalse(self.player.resume())
 
+    def test_progress_uses_open_device_milliseconds_only(self):
+        self.assertIsNone(self.player.played_seconds())
+        self.assertIsNone(self.player.total_seconds())
+        self.send.assert_not_called()
+        self.assertTrue(self.player.play(self.path))
+        alias = self.commands()[0].split()[-1]
+
+        def respond(command, result, size, callback):
+            result.value = {f"status {alias} length": " 182567 ", f"status {alias} position": "4532"}[command]
+            return 0
+
+        self.send.side_effect = respond
+        self.assertEqual(self.player.total_seconds(), 182.567)
+        self.assertEqual(self.player.played_seconds(), 4.532)
+        self.send.side_effect = None
+        self.player.stop()
+        self.send.reset_mock()
+        self.assertIsNone(self.player.played_seconds())
+        self.assertIsNone(self.player.total_seconds())
+        self.send.assert_not_called()
+
+    def test_bad_progress_never_stops_playback(self):
+        self.assertTrue(self.player.play(self.path))
+        answers = iter(["", "-5", "00:00:07", "playing", "0", "playing"])
+
+        def respond(command, result, size, callback):
+            result.value = next(answers)
+            return 0
+
+        self.send.side_effect = [1, OSError]
+        self.assertIsNone(self.player.total_seconds())
+        self.assertIsNone(self.player.played_seconds())
+        self.send.side_effect = respond
+        for _ in range(4):
+            self.assertIsNone(self.player.played_seconds())
+        self.assertEqual(self.player.played_seconds(), 0)
+        self.assertTrue(self.player.playing())
+        self.assertFalse(any(cmd.startswith(("stop ", "close ")) for cmd in self.commands()))
+
     def test_failed_controls_do_not_discard_the_open_track(self):
         self.assertTrue(self.player.play(self.path))
         self.send.side_effect = [1, 0, OSError, 0, 0, 0]

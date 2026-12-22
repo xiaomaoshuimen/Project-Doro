@@ -44,6 +44,9 @@ class CoverUITests(unittest.TestCase):
         self.launch = self.enterContext(patch("ui.cover_ui.QDesktopServices.openUrl", return_value=True))
         self.player = self.enterContext(patch("ui.cover_ui.Player")).return_value
         self.player.play.return_value = self.player.playing.return_value = True
+        self.taste = self.enterContext(patch("ui.cover_ui.music_taste"))
+        self.taste.begin.return_value = None
+        self.player.played_seconds.return_value = self.player.total_seconds.return_value = None
         self.online = self.enterContext(patch("services.ccmixter.CCMixter.search", return_value=[]))
         for provider in ("openverse.Openverse", "openverse.WikimediaCommons", "song_catalog.MusicBrainz", "netease.Netease"):
             self.enterContext(patch(f"services.{provider}.search", return_value=[]))
@@ -512,6 +515,107 @@ class CoverUITests(unittest.TestCase):
         self.assertFalse(d.playback_active)
         self.assertTrue(self.pet.worker.inbox.empty())
         run.assert_called_once()
+
+    def test_music_taste_waits_for_confirmed_progress_and_survives_pause(self):
+        ticket = object()
+        self.taste.begin.return_value = ticket
+        self.player.total_seconds.return_value = 180
+        self.fake_cloud()
+        self.pet.show_panel()
+        self.chat("唱《夏天的风》")
+        d = self.pet.cover_dialog
+        self.wait(lambda: not d.busy)
+        self.taste.begin.assert_called_once_with(self.root, self.root / "mix.mp3", "夏天的风")
+        self.player.played_seconds.return_value = 23.999
+        d._poll()
+        self.assertTrue(d.set_paused(True))
+        self.player.played_seconds.return_value = 24.25
+        d._poll()
+        self.taste.submit.assert_not_called()
+        self.assertTrue(d.set_paused(False))
+        d._poll()
+        d._poll()
+        self.taste.submit.assert_called_once_with(ticket, 24.25)
+        self.taste.begin.assert_called_once()
+
+    def test_music_taste_clip_unknown_length_and_replay(self):
+        d = self.pet.cover_controls()
+        d.output = {"mp3": str(self.track)}
+        for length, threshold in ((7.2, 6.2), (5, 4.5), (None, 6)):
+            with self.subTest(length=length):
+                ticket = object()
+                self.taste.begin.return_value = ticket
+                self.taste.submit.reset_mock()
+                self.player.total_seconds.return_value = length
+                d._listen(cached=True, replay=True)
+                self.taste.begin.assert_called_with(self.root, self.track, "")
+                for value in (None, float("nan"), threshold - 0.001):
+                    self.player.played_seconds.return_value = value
+                    d._poll()
+                self.taste.submit.assert_not_called()
+                self.player.played_seconds.return_value = threshold
+                d._poll()
+                self.taste.submit.assert_called_once_with(ticket, threshold)
+                d.stop_playback()
+
+    def test_music_taste_overreported_duration_uses_only_confirmed_progress(self):
+        d = self.pet.cover_controls()
+        d.output = {"mp3": str(self.track)}
+        ticket = object()
+        self.taste.begin.return_value = ticket
+        self.player.total_seconds.return_value = 13
+        self.player.played_seconds.return_value = 9.25
+        d._listen(cached=True, replay=True)
+        d._poll()
+        self.taste.submit.assert_not_called()
+        self.player.playing.return_value = False
+        d._poll()
+        self.taste.submit.assert_called_once_with(ticket, 9.25)
+        self.player.played_seconds.assert_called_once()
+
+    def test_music_taste_skips_failure_short_tracks_and_cancelled_playback(self):
+        d = self.pet.cover_controls()
+        d.output = {"mp3": str(self.track)}
+        self.player.play.return_value = False
+        d._listen()
+        self.taste.begin.assert_not_called()
+        self.player.play.return_value = True
+        d._listen()
+        d._poll()
+        self.player.total_seconds.assert_not_called()  # 没有观察许可
+        self.taste.begin.return_value = object()
+        self.player.total_seconds.return_value = 4.0
+        d._listen()
+        d._poll()
+        self.player.played_seconds.assert_not_called()
+        self.player.total_seconds.return_value = 180
+        self.player.played_seconds.return_value = 30
+        d._listen()
+        self.player.playing.return_value = False
+        d._poll()
+        self.player.played_seconds.assert_not_called()
+        self.player.playing.return_value = True
+        for cancel in (d.stop_playback, lambda: d._select(None), d.stop):
+            d.output = {"mp3": str(self.track)}
+            d._listen()
+            cancel()
+            d._poll()
+            self.assertIsNone(d._pending_listen)
+        self.taste.submit.assert_not_called()
+
+    def test_music_taste_exceptions_do_not_interrupt_or_retry_playback(self):
+        d = self.pet.cover_controls()
+        d.output = {"mp3": str(self.track)}
+        self.taste.begin.side_effect = [ValueError, object(), object()]
+        self.player.played_seconds.side_effect = [OSError, 10.0]
+        self.taste.submit.side_effect = RuntimeError
+        for _ in range(3):
+            d._listen()
+            d._poll()
+            d._poll()
+            self.assertTrue(d.playback_active)
+            d.stop_playback()
+        self.taste.submit.assert_called_once()
 
     def test_failed_pause_and_resume_do_not_flip_chat_button(self):
         self.fake_cloud()

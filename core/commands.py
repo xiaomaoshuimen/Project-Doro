@@ -7,7 +7,7 @@ from memory.calendar_index import snapshot as calendar_snapshot
 from memory.chat_commands import handle_chat_command, label, session_rows
 from memory import lifecycle, topics
 from memory.conversations import current, display_records, get_last_message, load_book, messages, recent_turns
-from character import emotions, growth, interests, needs, thoughts, reflection
+from character import emotions, growth, interests, intuition, music_taste, needs, thoughts, reflection
 from character.identity import NAME
 from core.interaction import channel, say
 from core import decisions
@@ -19,6 +19,9 @@ from time_system.network_clock import beijing_now
 from time_system.time_chat import local_answer
 
 
+INTUITION_HELP = "输入「查看直觉」查看本地统计。仅在开启自动记忆期间观察你是否在同一轮继续补发消息，不判断心情。"
+MUSIC_TASTE_HELP = f"输入「查看音乐审美」了解 {NAME} 自己的音乐偏好。用「清空兴趣和话题」可一并清空。"
+OBSERVATIONS = {"intuition": "聊天直觉", "music_taste": "音乐审美"}
 CHAT_HELP = {
     "summary": "管理聊天记录时，删除前会请你再次确认。长期记忆和用量统计会保留。",
     "items": [
@@ -26,6 +29,8 @@ CHAT_HELP = {
          "text": "输入「新建对话」即可开始。也可以输入「新建对话 读书笔记」为它取名。"},
         {"title": "回到旧对话",
          "text": "打开「对话列表」，点选要继续的对话。右键点击某段对话可单独删除。"},
+        {"title": "聊天直觉", "text": INTUITION_HELP},
+        {"title": "音乐审美", "text": MUSIC_TASTE_HELP},
         {"title": "删除消息",
          "text": "在「聊天记录」里把鼠标停在文字气泡上查看编号。输入「删除消息 3」可删除第 3 条。歌曲卡片不占编号。"},
         {"title": "按轮删除",
@@ -181,6 +186,13 @@ def calendar_data(book, history_file):
         return None
 
 
+def observation_snapshot(name, book, root):
+    if name == "music_taste":
+        return music_taste.snapshot(root)
+    memory = load_memory(root / storage.MEMORIES, notify=False)
+    return intuition.snapshot(book, memory)
+
+
 def show_page(query, book, root, history_file=None):
     """读取一次本地快照。桌宠用结构化数据绘制页面，终端继续用文字指令。"""
     name, keyword = query
@@ -194,6 +206,8 @@ def show_page(query, book, root, history_file=None):
         data = decisions.snapshot(root, beijing_now(), name)
     elif name in ("interests", "topics"):
         data = growth_snapshot(root, name)
+    elif name in OBSERVATIONS:
+        data = observation_snapshot(name, book, root)
     elif name == "prices":
         data = price_snapshot(root)
     elif name == "mood":
@@ -219,6 +233,16 @@ def handle_local_command(message, book, session, root, history_file):
     query = page_query(message)
     if query and hasattr(channel, "page"):
         show_page(query, book, root, history_file)
+        return True
+    if query and query[0] in OBSERVATIONS:
+        name = query[0]
+        data = observation_snapshot(name, book, root)
+        if data is None:
+            say(f"暂时无法读取{OBSERVATIONS[name]}，原文件已保留。")
+        else:
+            say(data["summary"])
+            for item in data["items"]:
+                say(f'{item["title"]}　{item["text"]}')
         return True
     if query and query[0] == "calendar":
         data = calendar_data(book, history_file)
@@ -289,6 +313,9 @@ def handle_local_command(message, book, session, root, history_file):
         return True
     before = current(book) if book is not None else None
     if book is not None and handle_chat_command(history_file, book, message):
+        if message in ("对话帮助", "聊天记录帮助", "会话帮助"):
+            say(INTUITION_HELP)
+            say(MUSIC_TASTE_HELP)
         if before != current(book):
             session.reset_streak()
             thoughts.clear(root)

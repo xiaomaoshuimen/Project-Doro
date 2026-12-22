@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from services.song_audio import check_download
-from services.song_catalog import same_title
+from services.song_catalog import ordered_candidates, title_score
 from services.song_sources import Song
 
 _SITE = "https://ccmixter.org"
@@ -127,25 +127,31 @@ class CCMixter:
             ids = [by_id[1]]
         elif key:
             rows = _query(cancel, t="search_uploads", search_type="match", search=title, limit=100)
-            ids = list(dict.fromkeys(_id(r) for r in rows
-                                     if _id(r) and same_title(_text(r.get("upload_name")), title)))
+            # 只用原有的一批详情请求。摘要中的近似候选不能挤掉同名录音。
+            scores = {}
+            for row in rows[:100]:
+                uid = _id(row)
+                score = title_score(_text(row.get("upload_name")), title)
+                if uid and score:
+                    scores[uid] = max(score, scores.get(uid, 0))
+            if sum(score == 1 for score in scores.values()) > 20:
+                raise ValueError("同名版本太多，请输入 ccMixter 和作品编号来点歌。")
+            ids = sorted(scores, key=scores.get, reverse=True)[:20]
         else:
             return []
         if not ids:
             return []
-        if len(ids) > 20:
-            raise ValueError("同名版本太多，请输入 ccMixter 和作品编号来点歌。")
         rows = _query(cancel, ids=",".join(ids), **({"limit": len(ids)} if len(ids) > 1 else {}))
         songs = {}
         for row in rows:
             uid = _id(row)
-            if uid in ids and (by_id or same_title(_text(row.get("upload_name")), title)):
+            if uid in ids and (by_id or title_score(_text(row.get("upload_name")), title)):
                 song = self._track(row)
                 if song:
                     songs[uid] = song
         if not songs:
-            raise ValueError("找到了同名作品，但未确认可改编的 CC BY 人声 MP3。请另选本地文件。")
-        return list(songs.values())
+            raise ValueError("找到了候选作品，但未确认可改编的 CC BY 人声 MP3。请另选本地文件。")
+        return list(songs.values()) if by_id else ordered_candidates(songs.values(), title)
 
     def _track(self, row):
         title = _text(row.get("upload_name"))

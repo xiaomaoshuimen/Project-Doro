@@ -1607,6 +1607,22 @@ class TestPet(unittest.TestCase):
         self.assertEqual(main.load_history()[0]["content"], "我跟你说")
         self.model.assert_called_once()
 
+    def test_intuition_opens_read_only_page_without_chat_bubbles(self):
+        self.start()
+        labels = self.details("查看直觉", "intuition")
+        self.assertIn("聊天直觉", labels)
+        self.assertNotIn("无法读取", labels)
+        self.model.assert_not_called()
+        self.assertFalse(self.history.exists())
+
+    def test_music_taste_opens_read_only_page_without_chat_bubbles(self):
+        self.start()
+        labels = self.details("查看音乐审美", "music_taste")
+        self.assertIn("音乐审美", labels)
+        self.assertNotIn("无法读取", labels)
+        self.model.assert_not_called()
+        self.assertFalse(self.history.exists())
+
     def test_pause_and_resume_only_unseen_bubbles(self):
         self.start()
         self.model.return_value = ("先说第一句。\n再说第二句。\n最后一句。", None, [], None)

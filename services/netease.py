@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from services.song_catalog import key, same_title
+from services.song_catalog import key, ordered_candidates, title_score
 from services.song_sources import Song
 
 
@@ -174,7 +174,7 @@ def _album_hits(rows, matches, title, artist, cancel):
 
     def belonging(entries):
         return [row for row in entries if any(a.get("id") == aid for a in _artists(row))
-                and same_title(_text(row.get("name")), title)]
+                and title_score(_text(row.get("name")), title)]
 
     hits = belonging(rows)
     for offset in (0, _PAGE):
@@ -202,13 +202,14 @@ class Netease:
         matches = {}
 
         def add(row):
-            if not same_title(_text(row.get("name")), title):
+            score = title_score(_text(row.get("name")), title)
+            if not score:
                 return
             if artist and not any(key(_text(a.get("name"))) == key(artist) for a in _artists(row)):
                 return
             song = _song(self, row)
-            if song:
-                matches.setdefault(song.track_id, song)
+            if song and (song.track_id not in matches or score > title_score(matches[song.track_id].title, title)):
+                matches[song.track_id] = song
 
         for row in rows:
             add(row)
@@ -223,7 +224,8 @@ class Netease:
                 raise
         if cancel.is_set():
             raise InterruptedError
-        return sorted(matches.values(), key=lambda s: (key(s.title) != key(title), s.track_id not in preferred))[:12]
+        ranked = sorted(matches.values(), key=lambda s: s.track_id not in preferred)
+        return ordered_candidates(ranked, title)[:12]
 
     def by_id(self, track_id: int, cancel) -> Song:
         if not _valid_id(track_id):

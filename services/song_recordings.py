@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import stat
 
-from services import cover, song_audio
+from services import cover, song_audio, song_catalog
 
 
 # 对应 tools/cover_engine/mix.export 和 services/cloud_cover/audio.save。
@@ -15,6 +15,9 @@ _MP3 = re.compile(r'Doro-([^<>:"/\\|?*\x00-\x1f]{1,48})\.mp3')
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _REPORT_LIMIT = 512 * 1024
 _INVALID = "找不到这份录音，或成品校验失败。"
+_SECTION = re.compile(
+    r"\s*(?:[-－—·_]|[（(【\[])\s*(?:片段|选段|副歌|试唱|试音)(?:版)?"
+    r"(?:\s*\d+(?:\.\d+)?\s*秒)?\s*[）)】\]]?$")
 
 
 def _check(path, limit=None):
@@ -70,26 +73,83 @@ def _entry(root, name):
     _check(folder / filename, 32 * 1024**2)
     mins, secs = divmod(round(seconds), 60)
     ref = dict(folder=name, mp3=filename, sha256=sha)
+    if report.get("kind") == "trial":
+        # 导入的试唱只允许去掉文件名里的固定后缀，不用报告任意重命名。
+        original = report.get("title")
+        if (not isinstance(original, str) or not original or original != original.strip(" .")
+                or not original.isprintable() or title[1] != original + "-试唱"):
+            raise ValueError(_INVALID)
+        return stamp, dict(title=original, detail=f"试唱 · {seconds:.1f} 秒", ref=ref)
     return stamp, dict(title=title[1], detail=f"{when:%m/%d %H:%M} · {mins:02}:{secs:02}", ref=ref)
 
 
 _BAD_ENTRY = (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError)
 
 
-def catalog() -> list[dict]:
+def catalog(*, cancel=None) -> list[dict]:
     """从当前输出目录找回以前的成品，坏记录不影响其他曲目。"""
     found = []
     try:
         root = _root()
         for path in root.iterdir():
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError
             try:
                 found.append(_entry(root, path.name))
             except _BAD_ENTRY:
                 continue
+    except InterruptedError:
+        raise
     except (OSError, ValueError):
         return []
     found.sort(key=lambda pair: (pair[0], pair[1]["ref"]["folder"]), reverse=True)
     return [item for _, item in found]
+
+
+def _recording_title(label, requested):
+    """本地截取会带「片段-」前缀，也兼容早期的「歌手 - 歌名（副歌）」等命名。"""
+    name = _SECTION.sub("", label.removeprefix("片段-")).strip()
+    section = name != label
+    if song_catalog.same_title(name, requested):
+        return "", name, section
+    singer, sep, track = name.rpartition(" - ")
+    if not sep:
+        singer, sep, track = name.partition("-")
+    if sep and singer.strip() and track.strip():
+        return singer.strip(), track.strip(), section
+    return "", name, section
+
+
+def find_recordings(title, cancel, artist="") -> list[dict]:
+    """仅提议回听。优先曲名、歌手吻合的成品，同级时保留目录的新到旧顺序。"""
+    if cancel.is_set():
+        raise InterruptedError
+    if not title or not song_catalog.key(title):
+        return []
+    wanted_artist = song_catalog.key(artist or "")
+    ranked = []
+    for item in catalog(cancel=cancel):
+        if cancel.is_set():
+            raise InterruptedError
+        singer, name, section = _recording_title(item["title"], title)
+        score = song_catalog.title_score(name, title)
+        if not 0 < score <= 1:
+            continue
+        detail = item["detail"]
+        trial = detail.startswith("试唱 · ")
+        if not trial:
+            label = "片段" if section else "旧录音"
+            detail = label + " · " + detail.rpartition(" · ")[2]
+        candidate = dict(item, title=name, detail=detail)
+        if singer:
+            candidate["artist"] = singer
+        preferred = bool(wanted_artist and song_catalog.key(singer) == wanted_artist)
+        rank = (score, preferred, not trial, not section)
+        ranked.append((rank, candidate))
+    if cancel.is_set():
+        raise InterruptedError
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in ranked[:3]]
 
 
 def capture(output: dict) -> dict:

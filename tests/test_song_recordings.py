@@ -4,25 +4,31 @@ import json
 from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from services import cover, song_recordings as recordings
+from services import cover, song_catalog, song_recordings as recordings
 from tests.test_song_audio import encode
 
 
-def recording(home, title="试音", stamp="20261222-201200", card=""):
-    """生成一份只有 MP3 和质检报告的两秒成品，供重听测试复用。"""
+def recording(home, title="试音", stamp="20261222-201200", card="", *, seconds=2., trial=False):
+    """生成一份只有 MP3 和质检报告的临时成品，供重听测试复用。"""
     name = "Doro-" + title
+    if trial:
+        name += "-试唱"
     machine = "-" + str(card) if card else ""
     folder = Path(home) / "output" / f"{name}{machine}-{stamp}-deadbeef"
     folder.mkdir(parents=True)
     mp3 = folder / (name + ".mp3")
-    raw = encode(samples=88200)
+    frames = round(seconds * 44100)
+    raw = encode(samples=frames)
     mp3.write_bytes(raw)
-    report = dict(rate=44100, seconds=2., mp3=dict(
-        file=mp3.name, frames=88200, sha256=hashlib.sha256(raw).hexdigest()))
+    report = dict(rate=44100, seconds=seconds, mp3=dict(
+        file=mp3.name, frames=frames, sha256=hashlib.sha256(raw).hexdigest()))
+    if trial:
+        report.update(kind="trial", title=title)
     (folder / "质检.json").write_text(json.dumps(report, ensure_ascii=False), "utf-8")
     return dict(folder=str(folder), mp3=str(mp3), audio=str(mp3.with_suffix(".wav")),
                 dry=str(folder / (name + "-清唱.wav")))
@@ -38,6 +44,90 @@ class RecordingTests(TestCase):
         self.mp3 = Path(self.output["mp3"])
         self.ref = recordings.capture(self.output)
 
+    def test_imported_trial_is_visible_and_only_opened_on_resolve(self):
+        trial = recording(self.home, "浪人琵琶", seconds=7.2, trial=True)
+        ref = recordings.capture(trial)
+        self.assertEqual(ref["mp3"], "Doro-浪人琵琶-试唱.mp3")
+        expected = dict(title="浪人琵琶", detail="试唱 · 7.2 秒", ref=ref)
+        with patch.object(hashlib, "file_digest", side_effect=AssertionError), \
+                patch.object(recordings.song_audio, "check_download", side_effect=AssertionError):
+            self.assertIn(expected, recordings.catalog())
+            self.assertEqual(recordings.find_recordings("浪人琵琶", Event()), [expected])
+            self.assertTrue(recordings.available(ref))
+        self.assertEqual(recordings.resolve(ref)["mp3"], trial["mp3"])
+
+    def test_report_cannot_relabel_another_song_as_trial(self):
+        trial = recording(self.home, "原曲", trial=True)
+        target = Path(trial["folder"]) / "质检.json"
+        report = json.loads(target.read_text("utf8"))
+        ref = recordings.capture(trial)
+        for wrong in ("另一首", "", " 原曲", None, ["原曲"]):
+            with self.subTest(wrong=wrong):
+                target.write_text(json.dumps(report | {"title": wrong}), "utf8")
+                self.assertFalse(recordings.available(ref))
+                self.assertFalse(recordings.find_recordings("另一首", Event()))
+                self.assertEqual([row["title"] for row in recordings.catalog()], ["试音"])
+        normal = json.loads(self.report.read_text("utf8"))
+        self.report.write_text(json.dumps(normal | {"title": "另一首"}), "utf8")
+        self.assertFalse(recordings.find_recordings("另一首", Event()))
+        self.assertEqual(recordings.catalog()[0]["title"], "试音")
+        self.report.write_text(json.dumps(normal | {"title": "试音", "kind": "trial"}), "utf8")
+        self.assertFalse(recordings.catalog())
+
+    def test_same_singer_and_full_recording_first_then_latest_clips(self):
+        full = recording(self.home, "甲 - 夏天的风", stamp="20261201-121314")
+        early = recording(self.home, "甲-夏天的风-片段", stamp="20261206-123000")
+        late = recording(self.home, "片段-甲 - 夏天的风", stamp="20261207-123000", card=3090)
+        recording(self.home, "乙 - 夏天的风", stamp="20261221-090000")
+        recording(self.home, "夏天的风", trial=True)
+        rows = recordings.find_recordings("夏天的风", Event(), "甲")
+        self.assertEqual([row["ref"] for row in rows], list(map(recordings.capture, [full, late, early])))
+        self.assertTrue(all(row["artist"] == "甲" and row["title"] == "夏天的风" for row in rows))
+        self.assertEqual([row["detail"] for row in rows], ["旧录音 · 00:02", "片段 · 00:02", "片段 · 00:02"])
+        self.assertEqual(recordings.find_recordings("夏天的风", Event())[0]["artist"], "乙")
+        self.assertEqual(recordings.find_recordings("夏天的枫", Event(), "甲")[0], rows[0])
+        self.assertEqual(recordings.find_recordings("完全不同", Event()), [])
+
+    def test_exact_match_beats_similar_title_and_preserves_hyphens(self):
+        recording(self.home, "日光-月光")
+        recording(self.home, "日光-月光", trial=True)
+        recording(self.home, "歌手 - 日光-夕阳（副歌）")
+        def score(name, requested):
+            self.assertEqual(requested, "日光-月光")
+            return {"日光-月光": 1., "日光-夕阳": .8}.get(name, 0)
+
+        with patch.object(song_catalog, "title_score", side_effect=score):
+            rows = recordings.find_recordings("日光-月光", Event())
+        self.assertEqual([row["title"] for row in rows], ["日光-月光", "日光-月光", "日光-夕阳"])
+        self.assertNotIn("artist", rows[0])
+        self.assertEqual(rows[-1]["artist"], "歌手")
+        self.assertEqual(rows[1]["detail"], "试唱 · 2.0 秒")
+
+    def test_version_suffix_is_not_a_singer_and_missing_library_yields_no_candidate(self):
+        recording(self.home, "晚风-Live")
+        result, = recordings.find_recordings("晚风", Event())
+        self.assertEqual(result["title"], "晚风-Live")
+        self.assertNotIn("artist", result)
+        with patch.object(cover, "HOME", self.home / "empty"):
+            self.assertEqual(recordings.find_recordings("晚风", Event()), [])
+
+    def test_cancel_before_and_during_catalog(self):
+        cancel = Event()
+        cancel.set()
+        with patch.object(recordings, "_root", side_effect=AssertionError), self.assertRaises(InterruptedError):
+            recordings.find_recordings("试音", cancel)
+        cancel.clear()
+        recording(self.home, "另一首")
+        read = recordings._entry
+
+        def first_only(*args):
+            cancel.set()
+            return read(*args)
+
+        with patch.object(recordings, "_entry", side_effect=first_only) as check, self.assertRaises(InterruptedError):
+            recordings.find_recordings("试音", cancel)
+        check.assert_called_once()
+
     def test_catalog_and_available_never_open_audio(self):
         recording(self.home, title="曲名-3090", stamp="20261221-125000")
         cloud = recording(self.home, title="片段-试音", stamp="20270101-090200", card="4090")
@@ -48,6 +138,7 @@ class RecordingTests(TestCase):
             return original(path, *args, **kwargs)
         with patch.object(Path, "open", observed):
             items = recordings.catalog()
+            recordings.find_recordings("试音", Event())
             self.assertTrue(recordings.available(self.ref))
             self.assertEqual(recordings.capture(cloud), items[0]["ref"])
         self.assertEqual({*opened}, {"质检.json"})

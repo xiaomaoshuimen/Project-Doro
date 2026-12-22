@@ -109,6 +109,7 @@ def delete_messages(session, action, number):
         turn, role = rows[number - 1]
         value = turn.pop(role)
         turn.pop("sent_at" if role == "user" else "replied_at", None)
+        turn.pop("rhythm_ms", None)
         preview = " ".join(value.split())
         if len(preview) > 60:
             preview = preview[:60] + "…"

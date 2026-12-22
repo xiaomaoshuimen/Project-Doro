@@ -207,7 +207,7 @@ class LyricView(QDialog):
             self.tracks.item(self.tracks.count() - 1).setToolTip(f"{_summary(song)}  ·  ID {song.track_id}")
         self.tracks.setCurrentRow(0)
         exact = [i for i, song in enumerate(result)
-                 if key(song.title) == key(self.order.title)
+                 if not song.fuzzy and key(song.title) == key(self.order.title)
                  and (not self.order.artist or key(song.artist) == key(self.order.artist))]
         if self.order.lyrics and (self.order.track_id or len(exact) == 1):
             self.tracks.setCurrentRow(0 if self.order.track_id else exact[0])

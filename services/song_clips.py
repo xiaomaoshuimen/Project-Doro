@@ -85,6 +85,16 @@ def parse_lrc(text: str) -> list[tuple[float, str, bool]]:
     return sorted(rows, key=lambda row: row[0])
 
 
+def has_lyric(source, clip):
+    """找歌与截取使用同一个歌词定位规则，支持跨行的短句。"""
+    if not clip or clip.kind != "lyric":
+        return False
+    try:
+        return bool(_from_lyrics(_lyrics(source), clip))
+    except ValueError:
+        return False
+
+
 def _from_lyrics(rows, clip, *, online=False):
     if clip.kind == "lyric":
         phrase = _words(clip.lyric)

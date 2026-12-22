@@ -49,6 +49,21 @@ class Player:
         # 保留同一个设备和当前进度，不重新打开文件。
         return self._opened and self._command(f"resume {self._alias}") is not None
 
+    def _seconds(self, field: str) -> float | None:
+        """只读当前 MP3 设备的毫秒值。读不到进度时不猜测，也不停止播放。"""
+        if not self._opened:
+            return None
+        raw = (self._command(f"status {self._alias} {field}") or "").strip()
+        if not raw.isascii() or not raw.isdecimal():
+            return None
+        return int(raw) / 1000
+
+    def played_seconds(self) -> float | None:
+        return self._seconds("position")
+
+    def total_seconds(self) -> float | None:
+        return self._seconds("length")
+
     def stop(self) -> None:
         if self._opened:
             self._command(f"stop {self._alias}")

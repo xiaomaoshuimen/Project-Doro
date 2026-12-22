@@ -131,7 +131,7 @@ def handle_command(root, message):
         say("暂时无法读取兴趣和话题，已保留原文件。")
         return True
     if message == "清空兴趣和话题":
-        if confirm_delete("清空所有对话共享的话题、关联、待分享想法和本地感知记录，恢复最初的兴趣和表达习惯",
+        if confirm_delete("清空所有对话共享的话题、关联、音乐审美、待分享想法和本地感知记录，恢复最初的兴趣和表达习惯",
                           kept="聊天记录、长期记忆、心情和用量统计"):
             if load(root, create=False) != data:
                 say("数据已经变化，未清空。")
@@ -139,10 +139,12 @@ def handle_command(root, message):
                 interests.reset(data["interests"])
                 data["topics"].clear()
                 if save(root, data):
-                    from character import thoughts
+                    from character import music_taste, thoughts
                     cleared = thoughts.clear(root, reset_growth=True)
                     reset = awareness.reset(root)
+                    music_reset = music_taste.reset(root)
                     say("已经恢复最初的兴趣，话题已清空。"
+                        + ("音乐审美已清空。" if music_reset else "音乐审美未能清空，请检查记录文件。")
                         + ("待分享想法和表达习惯已重置。" if cleared else "待分享想法和表达习惯未能重置。")
                         + ("本地感知记录已重置。" if reset else "本地感知记录未能重置，请检查记录文件。"))
                 else:

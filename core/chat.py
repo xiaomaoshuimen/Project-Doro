@@ -9,14 +9,14 @@ from pathlib import Path
 from openai import APIConnectionError, APIStatusError
 
 from services.billing import record_usage
-from memory import impressions, lifecycle
+from memory import impressions, lifecycle, topics
 from memory.conversations import (append_turn, commit, current, flatten, load_book, messages,
                                   new_session, recent_turns)
-from character import emotions, expression, growth, interests, needs, personality, thoughts
+from character import emotions, expression, growth, interests, intuition, music_taste, needs, personality, thoughts
 from character.identity import NAME
 from core.initiative import latest_turn
 from core import decisions, explore
-from core.interaction import ask, say, deliver, reply_parts
+from core.interaction import ask, say, channel, deliver, reply_parts
 from core.turns import BubbleReply, confirmed_text, control, is_local, is_query
 from core.commands import handle_local_command, set_usage_display, show_welcome
 from memory.prompt import Reaction
@@ -180,6 +180,9 @@ def reply_to_message(link, book, session, message, show_details, greeting, targe
     cue += decisions.interrupt(link.root, now, text, focus.importance)
     # 问候可能不携带历史。只在本地看近三轮是否说过相似的话，不把过滤掉的对话重新发送。
     closing = lifecycle.signal(text) != "活跃" and not lifecycle.sharing_result(text)
+    if (not closing and not focus.avoid and memory and memory["mode"] == "自动"
+            and profile and not topics.blocked(profile["topics"], "音乐")):
+        cue += music_taste.hint(link.root, text, now)
     tone = personality.reply_tone(text, [row["assistant"] for row in rows[-3:]], now.hour, closing=closing)
     plan = thoughts.plan(link.root, book, memory, profile, now, rows, text, mood, focus,
                          settings["thinking"]["mode"])
@@ -278,12 +281,17 @@ def present(turn, root, book, session):
     if not complete and note["state"] == "活跃":
         note["state"] = "暂停" if pause else "结束"
     start = max(book["next_pos"], turn.memory["start"]) if turn.memory else book["next_pos"]
+    rhythm_ms = None
     try:
         if active_path(root) != turn.target:
             raise ValueError("本轮聊天期间保存位置发生变化")
         if first:
+            # 只有桌宠支持合并气泡。把本次的等待规则和原记录一起提交，不回学旧版或手动期。
+            if (complete and hasattr(channel, "reply") and turn.suggestions is not None
+                    and turn.memory and turn.memory["mode"] == "自动"):
+                rhythm_ms = intuition.wait_group(message, note)
             saved, replied_at = save_exchange(turn.target, book, message, visible, start,
-                                              time.monotonic() - turn.sent, note)
+                                              time.monotonic() - turn.sent, note, rhythm_ms=rhythm_ms)
         else:
             updated = deepcopy(book)
             last = current(updated)["turns"][-1]
@@ -299,6 +307,12 @@ def present(turn, root, book, session):
         return None
     if first:
         session.record_chat(turn.sent, turn.received, replied_at)
+        if rhythm_ms is not None:
+            try:
+                intuition.observe(book, turn.memory, replied_at)
+            except Exception as error:
+                # 节奏观察属于附加功能，异常不能影响本轮的记忆和情绪处理。
+                diagnostics.record("growth", error)
     if not complete:
         return turn if pause else None
 
@@ -345,6 +359,7 @@ def close_latest(target, book, root):
     if topic.state not in ("封存", "结束"):
         updated = deepcopy(book)
         current(updated)["turns"][-1]["topic"] = dict(topic.note(), state="结束")
+        current(updated)["turns"][-1].pop("rhythm_ms", None)
         if commit(target, book, updated):
             thoughts.clear(root, closed=topic)
 
@@ -373,12 +388,12 @@ def prepare_context(book, memory, rows, message, greeting, now, profile):
     return history, previous
 
 
-def save_exchange(target, book, message, reply, start, elapsed, note):
+def save_exchange(target, book, message, reply, start, elapsed, note, *, rhythm_ms=None):
     """用本轮耗时还原发送时刻，把问题和回复一起保存。"""
     replied_at = beijing_now()
     sent_at = replied_at - timedelta(seconds=elapsed)
     saved = append_turn(target, book, message, reply, start,
-                        sent_at=sent_at, replied_at=replied_at, topic=note)
+                        sent_at=sent_at, replied_at=replied_at, topic=note, rhythm_ms=rhythm_ms)
     return saved, replied_at
 
 

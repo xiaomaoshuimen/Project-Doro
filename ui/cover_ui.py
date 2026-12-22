@@ -1,5 +1,6 @@
 """桌面点歌。聊天和手动面板共用一个任务与播放器，只有手动打开才显示窗口。"""
 from dataclasses import replace
+from math import isfinite
 from pathlib import Path
 from threading import Event, Thread
 
@@ -8,8 +9,9 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
                                QProgressBar, QPushButton, QVBoxLayout)
 
+from character import music_taste
 from character.identity import NAME
-from services import cloud_cover, cover, song_catalog, song_requests, song_sources
+from services import cloud_cover, cover, diagnostics, music_library, song_catalog, song_recordings, song_requests, song_sources
 from services.song_clips import Clip
 from services.song_requests import Order
 from services.song_player import Player
@@ -96,6 +98,33 @@ def _environment():
     return worker
 
 
+def _search_order(order, cancel):
+    """搜索和回听分两路。旧录音永远不会作为原曲交给翻唱引擎。"""
+    if order.provider in ("hifive", "jamendo"):
+        songs = song_sources.search(order, cancel)
+        if not songs:
+            source = "HIFIVE 免费测试曲库" if order.provider == "hifive" else "Jamendo"
+            raise ValueError(f"{source}没有找到匹配的歌。")
+        return [song for song in songs if not song.discovery_only] or songs, []
+    if order.provider == "local_lyrics":
+        matches = song_sources.search(order, cancel)
+        if not matches:
+            raise ValueError("本地曲库的同名 .lrc 歌词里没找到这句，换一句试试吧～")
+        return matches, []
+    try:
+        songs = song_sources.search(order, cancel)
+    except InterruptedError:
+        raise
+    except (ValueError, OSError):
+        recordings = song_recordings.find_recordings(order.title, cancel, order.artist)
+        if not recordings:
+            raise
+        return [], recordings
+    if songs and not songs[0].discovery_only:
+        return songs, []
+    return songs, song_recordings.find_recordings(order.title, cancel, order.artist)
+
+
 def _lookup(notify, cancel, task, value):
     """后台完成检索、下载与校验。取消后即使收到了结果也不再处理。"""
     result, message = None, ""
@@ -155,6 +184,7 @@ def _cloud_worker(progress, finished, cancel, source, prepared):
 
 class CoverDialog(QDialog):
     resolved = Signal(object, object, str)
+    summary_ready = Signal(object, object, str)
     cloud_progress = Signal(object, int, str)
     cloud_finished = Signal(object, object, str)
     playback_changed = Signal(str, bool)
@@ -194,6 +224,8 @@ class CoverDialog(QDialog):
         self.query.setPlaceholderText("输入歌名或粘贴抖音分享")
         self.query.setAccessibleName("歌名")
         self.query.setMaxLength(4096)
+        self.query.setToolTip("输入「我的曲库」查看本机存量，或用「查曲库 歌名」离线查询。\n"
+                              "指定平台可输入「HIFIVE搜歌 歌名」或「Jamendo搜歌 歌名」。")
         self.query.returnPressed.connect(self._request)
         self.search = QPushButton("只搜歌")
         self.search.clicked.connect(lambda: self._request(search_only=True))
@@ -225,6 +257,15 @@ class CoverDialog(QDialog):
         self.status.setTextFormat(Qt.PlainText)
         self.status.setMinimumHeight(42)
         body.addWidget(self.status)
+        previous = QHBoxLayout()
+        self.recordings = QComboBox()
+        self.recordings.setAccessibleName("以前的录音")
+        self.recordings.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        previous.addWidget(self.recordings, 1)
+        self.relisten = QPushButton("听旧录音")
+        self.relisten.clicked.connect(self._relisten)
+        previous.addWidget(self.relisten)
+        body.addLayout(previous)
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
         self.progress.setAccessibleName("翻唱进度")
@@ -272,6 +313,8 @@ class CoverDialog(QDialog):
         self.busy = self.cancelled = False
         self.source = self.output = None
         self.resolved.connect(self._resolved, Qt.QueuedConnection)
+        self.summary_ready.connect(self._show_summary, Qt.QueuedConnection)
+        self.summary_task = None
         self.cloud_progress.connect(self._cloud_progress, Qt.QueuedConnection)
         self.cloud_finished.connect(self._cloud_finished, Qt.QueuedConnection)
         self.cloud_job = None
@@ -280,6 +323,7 @@ class CoverDialog(QDialog):
         self.pending = self.prepared = self.song = None
         self.player = Player()
         self.paused = False
+        self._pending_listen = None
         self.playback_note = ""
         self.poll = QTimer(self)
         self.poll.timeout.connect(self._poll)
@@ -324,13 +368,28 @@ class CoverDialog(QDialog):
         """恢复这条消息对应的成品，只调用播放器，不重新搜歌或翻唱。"""
         if self.busy or not card.output or not card.song:
             return
+        self._play_recording(card.song, card.output, chat, card)
+
+    def _relisten(self):
+        item = self.recordings.currentData()
+        if self.busy or not item:
+            return
+        try:
+            output = song_recordings.resolve(item["ref"])
+        except ValueError:
+            self.status.setText("录音已丢失或被改动，请重新搜索。")
+            return
+        song = song_sources.Song(song_sources.LocalLibrary(), item["title"])
+        self._play_recording(song, output)
+
+    def _play_recording(self, song, output, chat=None, card=None):
         self._select(None)
         self.chat = chat
         if self.chat:
             self.chat.card = card
-        self.song = card.song
+        self.song = song
         self.source = self.song.path
-        self.output = card.output
+        self.output = output
         self.section = self.output.get("section")
         self.query.setText(self.song.title)
         self._label(self.song.label())
@@ -343,6 +402,16 @@ class CoverDialog(QDialog):
             self.query.clear()
             self.segment.display(None)
             self._select(None)
+
+    def _show_summary(self, ticket, result, error):
+        if not self.summary_task or ticket is not self.summary_task[0] or self.stopping:
+            return
+        _, chat = self.summary_task
+        self.summary_task = None
+        if chat:
+            chat.report(error or result, hint="曲库暂时打不开。" if error else "曲库整理好啦～")
+        elif not self.busy:
+            self.status.setText(error or result)
 
     def _request(self, request=None, *, chat=None, search_only=False):
         if self.busy:
@@ -362,6 +431,19 @@ class CoverDialog(QDialog):
         except ValueError as exc:
             self.status.setText(str(exc))
             return
+        if self.summary_task:
+            self.summary_task[0].set()
+            self.summary_task = None
+        if order.provider == "library_summary":
+            # 只读概览不重置选歌或中断当前播放器。
+            ticket = Event()
+            self.summary_task = ticket, chat
+            try:
+                Thread(target=_lookup, daemon=True, args=(self.summary_ready, ticket,
+                       lambda _, cancel: music_library.summary(cancel), None)).start()
+            except RuntimeError:
+                self._show_summary(ticket, None, "没能刷新曲库，稍后再试试吧。")
+            return
         if order.provider == "netease":
             self.music.search(order, chat)
             if not chat:
@@ -370,17 +452,22 @@ class CoverDialog(QDialog):
         if not order.title:
             self.status.setText("还没认出歌名，请补充《歌名》再搜。")
             return
-        self.query.setText(f"{order.artist} - {order.title}" if order.artist else order.title)
+        if order.provider == "local_lyrics":
+            self.query.clear()
+        elif order.provider in ("library", "jamendo", "hifive"):
+            command = {"library": "查曲库", "jamendo": "Jamendo搜歌", "hifive": "HIFIVE搜歌"}
+            self.query.setText(f"{command[order.provider]} 《{order.title}》")
+        else:
+            self.query.setText(f"{order.artist} - {order.title}" if order.artist else order.title)
         self._select(None, order.title)
         self.request = order
         self.segment.display(order.clip)
         self.chat = chat
         if self.chat and not order.search_only:
             self.chat.prepare(order.title, order.clip)
-        if not order.search_only and not self.cloud.isChecked() and (problem := cover.environment_error()):
-            self._failed(problem)
-            return
-        self._lookup(song_sources.search, order, "先找本地歌曲，未命中时再查询在线曲库…")
+        messages = {"local_lyrics": "正在本地曲库里找这句歌词…", "library": "正在查询本地曲库…",
+                    "hifive": "正在查 HIFIVE 免费测试曲库…", "jamendo": "正在查 Jamendo…"}
+        self._lookup(_search_order, order, messages.get(order.provider, "先找本地歌曲，未命中时再查询在线曲库…"))
 
     def _lookup(self, task, value, message):
         self.pending = Event()
@@ -405,6 +492,20 @@ class CoverDialog(QDialog):
             self.source = result.path
             self.section = result.section
             self._launch()
+        else:
+            self._show_results(*result)
+
+    def _show_results(self, result, recordings):
+        if recordings:
+            for item in recordings:
+                label = " · ".join(filter(None, [item["title"], item.get("artist"), item["detail"]]))
+                self.recordings.addItem(label, item)
+            self.recordings.show()
+            self.relisten.show()
+        if not result and recordings:
+            self._idle("还没找到可翻唱的原曲，可以先听以前的录音。")
+            if self.chat and not self.stopping:
+                self.chat.offer_recordings(recordings, self.request)
         elif not result:
             self._failed("没找到同名的可用歌曲。可以检查歌名，或选一份本地原曲。",
                          "没找到这首歌呢。看看歌名对不对，或者去「点歌翻唱」里选一份原曲吧～")
@@ -413,18 +514,26 @@ class CoverDialog(QDialog):
             self._label(self.song.label())
             self._sing()
         else:
-            self.choices.addItem("请选择一个版本")
+            fuzzy = any(song.fuzzy for song in result)
+            self.choices.addItem("请确认你想听的歌" if fuzzy else "请选择一个版本")
             for song in result:
                 self.choices.addItem(song.label(), song)
             if result[0].discovery_only:
                 self.choices.setCurrentIndex(1)
                 self.song = result[0]
                 self._label(self.song.label())
-                self._idle("查到了曲目信息，但没有可直接翻唱的音频。可查看作品页或选择本机原曲。")
+                self._idle("查到了曲目信息。可以听以前的录音，或选择本机原曲。" if recordings else
+                           "查到了曲目信息，还需要选择本机原曲才能翻唱。")
             else:
-                self._idle("选好版本和范围后点「开始翻唱」。")
+                self._idle("找到了相近的歌，请先确认曲名和版本，再点「开始翻唱」。" if fuzzy else
+                           "选好版本和范围后点「开始翻唱」。")
             if self.chat and not self.stopping:
-                self.chat.versions(result, self.request, self.cloud.isChecked())
+                if recordings:
+                    if self.request.provider == "library":
+                        self.chat.versions(result, self.request, self.cloud.isChecked())
+                    self.chat.offer_recordings(recordings, self.request)
+                else:
+                    self.chat.versions(result, self.request, self.cloud.isChecked())
 
     def _version(self, index):
         if index >= 0 and not self.busy:
@@ -432,7 +541,7 @@ class CoverDialog(QDialog):
             self.source = None
             self._label(self.song.label() if self.song else "尚未选择版本")
             if self.song and self.song.discovery_only:
-                self._idle("这条仅有曲目信息，可以打开作品页。")
+                self._idle("这条仅有曲目信息，可以打开作品页。" if self.song.page else "这里只保存了曲目资料。")
             else:
                 self._idle("选好版本后点「开始翻唱」。")
 
@@ -477,6 +586,9 @@ class CoverDialog(QDialog):
         self.request = None
         self.section = None
         self.choices.clear()
+        self.recordings.clear()
+        self.recordings.hide()
+        self.relisten.hide()
         self.song = self.cache_key = None
         self.source = path
         self.output = None
@@ -710,7 +822,10 @@ class CoverDialog(QDialog):
             note += "\n" + _section_note(self.section)
         if self.chat and not replay:
             self.chat.ready(self.song, self.output, _section_note(self.section).rsplit(" · ", 1)[-1])
-        if self.player.play(Path(self.output["mp3"])):
+        self._pending_listen = None
+        path = Path(self.output["mp3"])
+        if self.player.play(path):
+            self._begin_listen(path)
             self.playback_note = note
             self._show_playback(paused=False)
             self.status.setText("唱好啦，正在放给你听～" + note)
@@ -722,6 +837,41 @@ class CoverDialog(QDialog):
                 self.chat.report("歌唱好了，可是没放出声。去「点歌翻唱」里点「播放」试试吧。")
         if self.chat and not cached and (self.output.get("cleanup_warning") or "署名未保存" in note):
             self.chat.report(note.strip())
+
+    def _begin_listen(self, path):
+        """播放成功后才开始观察，短片段尽量等到尾声。"""
+        try:
+            ticket = music_taste.begin(self.pet.settings.parent, path, self.song.title if self.song else "")
+            if ticket is None:
+                return
+            total = self.player.total_seconds()
+            threshold = 6.0
+            if total is not None and isfinite(total):
+                if total <= 4.5:
+                    return
+                threshold = max(4.5, min(24.0, total - 1.0))
+            self._pending_listen = ticket, threshold, 0.0
+        except Exception as error:
+            diagnostics.record("growth", error)
+
+    def _observe_listen(self, *, ended=False):
+        """只依据播放器的实际位置，暂停时间不算。同一次播放最多提交一次。"""
+        if self._pending_listen is None:
+            return
+        ticket, threshold, confirmed = self._pending_listen
+        try:
+            # 可变码率的录音有时被报得过长。播放器已经停止时只取上次确实播过的位置。
+            seconds = confirmed if ended else self.player.played_seconds()
+            if seconds is None or not isfinite(seconds) or seconds < 4.5:
+                return
+            if not ended and seconds < threshold:
+                self._pending_listen = ticket, threshold, seconds
+                return
+            self._pending_listen = None
+            music_taste.submit(ticket, seconds)
+        except Exception as error:
+            self._pending_listen = None
+            diagnostics.record("growth", error)
 
     @property
     def playback_active(self):
@@ -765,6 +915,7 @@ class CoverDialog(QDialog):
             self._notify_if_hidden(self.status.text())
 
     def _silence(self):
+        self._pending_listen = None
         self.poll.stop()
         self.player.stop()
         self.paused = False
@@ -775,7 +926,12 @@ class CoverDialog(QDialog):
         self.playback_changed.emit("", False)
 
     def _poll(self):
-        if self.poll.isActive() and not self.player.playing():
+        if not self.poll.isActive() or self.paused:
+            return
+        if self.player.playing():
+            self._observe_listen()
+        else:
+            self._observe_listen(ended=True)
             self._silence()
             self.status.setText("唱完啦，还想再听一次吗？")
 
@@ -817,6 +973,9 @@ class CoverDialog(QDialog):
     def stop(self):
         """仅在退出整个桌宠时调用，关闭此对话框不打断翻唱。"""
         self.stopping = True
+        if self.summary_task:
+            self.summary_task[0].set()
+            self.summary_task = None
         self.music.cancel()
         self.music.close()
         self._silence()

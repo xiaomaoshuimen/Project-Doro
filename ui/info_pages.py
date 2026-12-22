@@ -610,6 +610,8 @@ class DetailsView(InfoPage):
     """一次展示一份只读快照，长说明自动换行。"""
     TITLES = {
         "interests": ("兴趣爱好", "interest"),
+        "intuition": ("聊天直觉", "interest"),
+        "music_taste": ("音乐审美", "music"),
         "topics": ("关注话题", "topic"),
         "prices": ("模型价格", "price"),
         "mood": ("当前情绪", "mood"),

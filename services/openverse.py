@@ -14,7 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import av
 
 from services.song_audio import _deny_external
-from services.song_catalog import same_title
+from services.song_catalog import ordered_candidates, title_score
 from services.song_sources import Song
 
 
@@ -161,7 +161,7 @@ class Openverse:
             page = _text(row.get("foreign_landing_url"))
             name, artist = _text(row.get("title")), _text(row.get("creator"))
             if (not origin or not origin.fullmatch(page) or not name or not artist
-                    or not same_title(name, title) or len(artist) > 200):
+                    or not title_score(name, title) or len(artist) > 200):
                 continue
             tags = row.get("tags")
             if not isinstance(tags, list):
@@ -180,7 +180,7 @@ class Openverse:
             if license_url and duration:
                 found[page] = Song(self, name, artist, page=page, license=license_url,
                                    duration=duration, discovery_only=True)
-        return list(found.values())
+        return ordered_candidates(found.values(), title)
 
     def prepare(self, song, folder, cancel):
         raise ValueError("Openverse 上的这条结果仅供查阅，不能直接翻唱。")
@@ -239,7 +239,7 @@ class WikimediaCommons:
         if not url or _text(page.get("title")).replace(" ", "_") != "File:" + filename:
             return None
         name = filename.rpartition(".")[0].replace("_", " ")
-        if not same_title(name, requested):
+        if not title_score(name, requested):
             return None
         artist = field("Attribution") or field("Artist")
         code = field("LicenseShortName").lower().replace("cc by ", "by/")
@@ -262,7 +262,8 @@ class WikimediaCommons:
             return []
         pages = _wiki(cancel, generator="search", gsrnamespace=6, gsrlimit=12,
                       gsrsearch=f'intitle:"{title}" filetype:audio')
-        return [song for page in pages[:12] if (song := self._track(page, title))]
+        songs = [song for page in pages[:12] if (song := self._track(page, title))]
+        return ordered_candidates(songs, title)
 
     def prepare(self, song, folder, cancel):
         filename, url = _commons_url(song.url)
@@ -270,7 +271,8 @@ class WikimediaCommons:
             raise ValueError("无法确认 Wikimedia 文件。")
         pages = _wiki(cancel, titles="File:" + filename)
         current = self._track(pages[0], song.title) if len(pages) == 1 else None
-        if not current or (current.page, current.url, current.artist, current.license, current.size) != (
+        if not current or current.title != song.title or (
+                current.page, current.url, current.artist, current.license, current.size) != (
                 song.page, song.url, song.artist, song.license, song.size):
             raise ValueError("原站的文件、作者或许可已经变化，请重新搜歌。")
         audio = _fetch(url, cancel, download=True, size=current.size)

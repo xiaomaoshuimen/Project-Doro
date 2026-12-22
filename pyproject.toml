@@ -1,12 +1,13 @@
 [project]
 name = "project-xiyue"
-version = "1.4.0"
+version = "1.5.0"
 requires-python = ">=3.13"
 dependencies = [
     "av>=16,<20",
     "cryptography>=46.0.5",
     "openai>=3.71.0",
     "paramiko>=4.0.0,<5",
+    "pypinyin>=0.55,<1",
     "pyside6-essentials>=6.8,<7",
     "python-dotenv>=1.2.4",
 ]

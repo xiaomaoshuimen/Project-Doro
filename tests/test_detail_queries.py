@@ -19,7 +19,8 @@ from time_system.session import TimeSession
 NOW = datetime(2026, 12, 17, 10, tzinfo=BEIJING)
 ROUTES = {
     "查看兴趣": "interests", "查看话题": "topics", "查看价格": "prices",
-    "情绪详情": "mood", "对话帮助": "chat_help", "记忆帮助": "memory_help",
+    "情绪详情": "mood", "查看直觉": "intuition", "查看音乐审美": "music_taste",
+    "对话帮助": "chat_help", "记忆帮助": "memory_help",
 }
 
 
@@ -45,10 +46,9 @@ class DetailQueryTests(unittest.TestCase):
         self.refresh.assert_not_called()
         return out.getvalue()
 
-    def view(self, command):
-        # 即便聊天记录无法读取，独立的详情仍然可以打开。
+    def view(self, command, book=None):
         with patch.object(channel, "page", create=True) as page, patch.object(channel, "write", create=True) as write:
-            self.assertTrue(commands.handle_local_command(command, None, None, self.root, None))
+            self.assertTrue(commands.handle_local_command(command, book, None, self.root, None))
         write.assert_not_called()
         page.assert_called_once()
         name, data, keyword = page.call_args.args
@@ -64,7 +64,7 @@ class DetailQueryTests(unittest.TestCase):
         for other in ("查看话题状态", "查看心情", "更新价格", "话题详情 音乐"):
             self.assertIsNone(turns.page_query(other))
 
-    def test_all_six_desktop_queries_stay_local_without_creating_a_profile(self):
+    def test_desktop_queries_stay_local_without_creating_a_profile(self):
         with patch.object(channel, "page", create=True) as page:
             output = self.local_queries()
         self.assertEqual([entry.args[0] for entry in page.call_args_list], list(ROUTES.values()))
@@ -73,7 +73,7 @@ class DetailQueryTests(unittest.TestCase):
             self.assertEqual(keyword, "")
             self.assertNotIn(data["summary"], output)
             self.assertTrue(data["summary"])
-            if name in ("topics", "interests", "prices"):
+            if name in ("topics", "interests", "prices", "intuition", "music_taste"):
                 self.assertEqual(data["items"], [])
             else:
                 self.assertTrue(data["items"])
@@ -81,6 +81,50 @@ class DetailQueryTests(unittest.TestCase):
                     self.assertTrue(item["title"] and item["text"])
         self.assertFalse((self.root / storage.GROWTH).exists())
         self.assertFalse((self.root / storage.MEMORIES).exists())
+
+    def test_intuition_shares_read_only_snapshot_with_terminal(self):
+        book = commands.load_book(chat.HISTORY_FILE)
+        data = dict(summary="仅在本地统计", items=[dict(title="短句和问号", text="同一轮继续补发了 3 次")])
+        with patch.object(commands.intuition, "snapshot", return_value=data) as snapshot:
+            self.assertEqual(self.view("查看直觉", book), data)
+            snapshot.assert_called_once_with(book, commands.load_memory(self.root / storage.MEMORIES))
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(commands.handle_local_command("查看直觉", book, None, self.root, None))
+        for part in ("仅在本地统计", "短句和问号", "同一轮继续补发了 3 次"):
+            self.assertIn(part, out.getvalue())
+        self.assertFalse(chat.HISTORY_FILE.exists())
+        self.assertFalse((self.root / storage.MEMORIES).exists())
+
+    def test_intuition_handles_missing_book_and_preserves_broken_memory(self):
+        self.assertIsNone(self.view("查看直觉"))
+        path = self.root / storage.MEMORIES
+        path.write_bytes(b'{"incomplete":')
+        book = commands.load_book(chat.HISTORY_FILE)
+        self.assertIsNone(self.view("查看直觉", book))
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(commands.handle_local_command("查看直觉", book, None, self.root, None))
+        self.assertIn("无法读取聊天直觉", out.getvalue())
+        self.assertEqual(path.read_bytes(), b'{"incomplete":')
+        self.assertIn("查看直觉", str(self.view("对话帮助")))
+
+    def test_music_taste_is_shared_without_needing_a_chat_book(self):
+        data = dict(summary="本地观察", items=[dict(title="声音起伏", text="还在了解自己的偏好")])
+        with patch.object(commands.music_taste, "snapshot", return_value=data) as snapshot:
+            self.assertEqual(self.view("查看音乐审美"), data)
+            snapshot.assert_called_once_with(self.root)
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(commands.handle_local_command("查看音乐审美", None, None, self.root, None))
+            self.assertEqual(snapshot.call_count, 2)
+        for part in ("本地观察", "声音起伏", "还在了解自己的偏好"):
+            self.assertIn(part, out.getvalue())
+        self.assertIn("查看音乐审美", str(self.view("对话帮助")))
+
+    def test_unavailable_music_taste_is_not_treated_as_an_empty_profile(self):
+        with patch.object(commands.music_taste, "snapshot", return_value=None):
+            self.assertIsNone(self.view("查看音乐审美"))
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(commands.handle_local_command("查看音乐审美", None, None, self.root, None))
+        self.assertIn("无法读取音乐审美", out.getvalue())
 
     def test_topics_filter_blocked_and_interests_describe_saved_preferences(self):
         profile = growth.load(self.root)
@@ -136,7 +180,8 @@ class DetailQueryTests(unittest.TestCase):
 
     def test_terminal_keeps_existing_text_commands(self):
         output = self.local_queries()
-        for label in ("兴趣详情", "还没有可显示的话题", "更新价格", "担心", "删除消息 3", "暂停记忆"):
+        for label in ("兴趣详情", "还没有可显示的话题", "更新价格", "担心", "删除消息 3",
+                      "暂停记忆", "查看直觉", "查看音乐审美"):
             self.assertIn(label, output)
 
     def test_manual_sync_notification_has_no_empty_chat_line(self):

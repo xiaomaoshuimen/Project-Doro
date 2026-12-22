@@ -199,7 +199,7 @@ def context(book, memory, turns=None):
     return flatten(recent_turns(book, memory, turns))
 
 
-def append_turn(path, book, message, reply, pos, *, sent_at, replied_at, topic=None):
+def append_turn(path, book, message, reply, pos, *, sent_at, replied_at, topic=None, rhythm_ms=None):
     # pos 是跨会话的累计位置，删消息不回退。忘记长期记忆后，旧对话也不会把它带回来。
     updated = deepcopy(book)
     updated["next_pos"] = pos + 2
@@ -208,5 +208,7 @@ def append_turn(path, book, message, reply, pos, *, sent_at, replied_at, topic=N
             "replied_at": replied_at.isoformat(timespec="seconds")}
     if topic is not None:
         turn["topic"] = topic
+    if rhythm_ms is not None:
+        turn["rhythm_ms"] = rhythm_ms
     current(updated)["turns"].append(turn)
     return commit(path, book, updated)
