@@ -3,6 +3,7 @@ import re
 from datetime import date
 
 from memory.facts import age_value, fact_state, preference_states, trim_tone
+from memory.song_preferences import parse as song_preference
 
 
 PRIVATE = re.compile(
@@ -82,6 +83,10 @@ _SMALL_TALK = re.compile(
     r"知道了|明白了|我知道了|我明白了|我在听|没问题|可以了?|doro|hi|hello)", re.I
 )
 _AGE = re.compile(r"(?:我(?:今年|现在|已经)?|今年我?|我的年龄是)?\s*(?:刚满|满)?\d+\s*岁了?")
+_VAGUE_MUSIC = re.compile(
+    r"我.{0,8}(?:喜欢|爱|偏爱|讨厌)听?(?:这|那)"
+    r"(?:首(?:歌|曲子)?|(?:首(?:歌|曲子)?|个)的?(?:版本?|完整版|抖音版|[洛落]雪版|短版|片段版?))了?"
+)
 
 
 def blocked(message: str) -> bool:
@@ -157,7 +162,8 @@ def _parts(message: str, *, semantic: bool) -> list[str]:
         if qualifier is not None:
             start = qualifier
             part = message[start:end]
-        if not 3 <= len(part) <= 100 or re.search("[?？]", sep) or _UNCERTAIN.search(value):
+        if (not 3 <= len(part) <= 100 or re.search("[?？]", sep) or _UNCERTAIN.search(value)
+                or _VAGUE_MUSIC.fullmatch(value)):
             continue
         if value.startswith(("我叫", "我的名字是", "我改名叫", "我希望你叫我")) and not identity_key(part):
             continue
@@ -188,9 +194,9 @@ def local_kind(part: str) -> str | None:
     if blocked(part) or not 3 <= len(part) <= 100:
         return None
     value = trim_tone(part)
-    if _UNCERTAIN.search(value):
+    if _UNCERTAIN.search(value) or _VAGUE_MUSIC.fullmatch(value):
         return None
-    if identity_key(part) or _SCHOOL.fullmatch(value) or age_value(part) is not None:
+    if identity_key(part) or _SCHOOL.fullmatch(value) or age_value(part) is not None or song_preference(part):
         return "基础"
     state = fact_state(part)
     if not state:

@@ -201,6 +201,8 @@ def reset(root):
         _generation += 1
         path = root / storage.MUSIC_TASTE
         try:
+            from services import song_versions
+            song_versions.reset(root)
             if path.exists():
                 storage.save_json(path, dict(version=1, songs=[]))
             return True

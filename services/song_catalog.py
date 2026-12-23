@@ -15,13 +15,13 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 _SLOTS = BoundedSemaphore(6)
 _VERSION = re.compile(
     r"\s*(?:[-·]\s*|[(（\[【])(?:live|remix|dj|cover|a\s*cap+ella|sung with full lyrics|vocals?|"
-    r"翻唱|现场|清唱|合唱|慢速|加速|伴奏|纯音乐|副歌|片段)(?:版)?[）)\]】]?\s*$", re.I)
+    r"翻唱|现场|清唱|合唱|慢速|加速|伴奏|纯音乐|副歌|片段|完整|短|长|抖音|剪辑)(?:版)?[）)\]】]?\s*$", re.I)
 _EDITION = re.compile(
     r"(?:\s*[(\[【](?:原唱|翻唱|现场|演唱会|抖音|伴奏|纯音乐|live|remix|cover|feat\.?|dj|acoustic|"
     r"instrumental|karaoke|remaster)[^)\]】]{0,50}[)\]】]|"
     r"[\s._\-—–·]+(?:live|remix|dj|cover|instrumental|karaoke|acoustic|mv|hq|sq|flac|无损|高音质|"
     r"完整版|原版|原唱|加速|慢速|清唱|合唱|现场|翻唱|伴奏|纯音乐)(?:版)?|"
-    r"(?:伴奏|纯音乐|翻唱|现场|清唱|合唱|加速|慢速|钢琴|吉他|无损|完整)版)$")
+    r"(?:伴奏|纯音乐|翻唱|现场|清唱|合唱|加速|慢速|钢琴|吉他|无损|完整|短|长|抖音|剪辑|片段)版)$")
 _INSTRUMENTAL = re.compile(r"伴奏|纯音乐|純音樂|无人声|消音|instrumental|karaoke|off[\s_-]*vocal", re.I)
 _CC_ID = re.compile(r"ccmixter\s+#?[1-9][0-9]{0,9}", re.I)
 
@@ -150,7 +150,8 @@ def ordered_candidates(songs, title):
 
 def requires_choice(song, order):
     """不同歌手、未证实的歌手、特别版，均不直接发起付费任务。"""
-    if order.search_only or order.shared or song.discovery_only or song.fuzzy or instrumental(song.title):
+    if (order.natural or order.search_only or order.shared or getattr(order, "edition", "")
+            or song.discovery_only or song.fuzzy or instrumental(song.title)):
         return True
     if order.artist and key(order.artist) != key(song.artist):
         return True

@@ -10,6 +10,7 @@ from ui.calendar_view import CalendarView
 from ui.explore_view import ExploreView
 from ui.chat_widgets import Bubble, MessageEditor, button, icon, message_scroll
 from ui.chat_menu import ChatMenu
+from ui.media_drop import MediaDrop
 from ui.info_pages import (DecisionView, DetailsView, HistoryView, IntentionsView, MemoryView, NeedsView,
                            SessionsView, StatsView)
 
@@ -250,6 +251,7 @@ class ChatPanel(QWidget):
         row.addWidget(go)
         layout.addWidget(composer)
         self.dialogue = Dialogue(self)
+        self.media_drop = MediaDrop(self)
         self.finish.clicked.connect(self.dialogue.shortcut)
         self.set_state("正在准备…", True)
 
@@ -328,6 +330,7 @@ class ChatPanel(QWidget):
             self.show_next_part()
 
     def hideEvent(self, event):
+        self.media_drop.hide()
         self.menu.hide()
         if self.bubble_popup is not None:
             self.bubble_popup.close()
@@ -344,6 +347,7 @@ class ChatPanel(QWidget):
 
     def add_bubble(self, text, mine=False, *, scroll=True):
         bubble = Bubble(text, mine, self.width() - 86)
+        bubble.setAcceptDrops(False)
         if mine:
             bubble.menu_provider = self.bubble_menu
         return self.add_message(bubble, mine, scroll=scroll)
@@ -367,6 +371,8 @@ class ChatPanel(QWidget):
             protected.update(item.bubble for item in dialogue.messages if item.bubble is not None)
             if dialogue.song_chat and dialogue.song_chat.card is not None:
                 protected.add(dialogue.song_chat.card)
+            if dialogue.song_chat and getattr(dialogue.song_chat, "import_card", None) is not None:
+                protected.add(dialogue.song_chat.import_card)
         index = 0
         while self.bubbles.count() > self.MAX_BUBBLES and index < self.bubbles.count():
             widget = self.bubbles.itemAt(index).widget()
@@ -421,6 +427,7 @@ class ChatPanel(QWidget):
             self.dialogue.cancel_edit()
             return False
         editor = MessageEditor(text, self.width() - 86)
+        editor.input.installEventFilter(self.media_drop)
         editor.save_requested.connect(self.save_edit)
         editor.cancel_requested.connect(self.cancel_edit)
         self.editor = editor

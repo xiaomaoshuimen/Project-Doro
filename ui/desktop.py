@@ -931,6 +931,9 @@ class Pet(QWidget):
         QApplication.quit()
 
     def shutdown(self):
+        if self.panel.dialogue.song_chat is not None:
+            self.panel.dialogue.song_chat.natural.cancel()
+            self.panel.dialogue.song_chat.cancel_import()
         self.dialogs.stop()
         self.explorer.stop()
         if self.cover_dialog is not None:

@@ -15,6 +15,7 @@ from services.song_catalog import MusicBrainz, base_title, instrumental, key, lo
 if TYPE_CHECKING:
     from services.song_clips import Clip
     from services.song_requests import Order
+    from services.song_versions import Edition
 
 
 class Source(Protocol):
@@ -42,9 +43,21 @@ class Song:
     seconds: float = 0.
     timeline: Lyrics | None = field(default=None, repr=False)
     fuzzy: bool = False
+    file_stamp: tuple = field(default=(), repr=False)
+    # 仅保留用户主动点名的检索词，不能用文件名、音轨标签自动拼接网络请求。
+    lyric_query: tuple[str, str] | None = field(default=None, repr=False, compare=False)
+    edition: Edition | None = field(default=None, repr=False, compare=False)
+
+    def check_import(self):
+        if self.file_stamp:
+            from services.song_import import stamp
+            if not self.path or stamp(self.path) != self.file_stamp:
+                raise ValueError("这份音频已移动或更改，请重新拖入文件。")
 
     def label(self):
         if self.path:
+            if self.edition:
+                return " · ".join(filter(None, [self.path.name, self.edition.label, self.edition.reason]))
             if self.title not in self.path.stem:
                 return " · ".join(filter(None, [self.source.name, self.title, self.artist, self.path.name]))
             return f"{self.source.name} · {self.path.name}"
@@ -55,7 +68,7 @@ class Song:
         """只复用本次启动中、同一音色配置下生成的同一个版本。"""
         def version(path):
             info = path.stat()
-            return path, info.st_size, info.st_mtime_ns
+            return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
         try:
             profile = version(cover.HOME / "cover-profile.json")
@@ -67,7 +80,7 @@ class Song:
                     lrc = version(sidecar)
                 elif self.timeline:
                     lrc = self.timeline.song.track_id, hash(self.timeline.text)
-            return self.source.name, profile, source, self.clip, lrc
+            return self.source.name, profile, source, self.clip, lrc, self.lyric_query
         except OSError:
             return None
 
@@ -191,6 +204,7 @@ class LocalLibrary:
         return similar[:5]
 
     def prepare(self, song, folder, cancel):
+        song.check_import()
         if song.path.is_symlink() or not song.path.is_file():
             raise ValueError("这首歌已经不在曲库里了，重新搜一下吧。")
         return song.path
@@ -260,7 +274,19 @@ def search(request: str | Order, cancel: Event) -> list[Song]:
         raise ValueError("这个曲库暂时无法查询。")
     local, *online = sources()
     browse = not isinstance(request, str) and request.search_only
-    found = local.search(title, cancel, artist, all_versions=browse)
+    # 点歌不能因为一份文件恰好只用歌名命名，就漏掉带歌手、来源或版本标签的同名曲。
+    expanded = not isinstance(request, str) and not browse and (not artist or bool(request.edition))
+    found = local.search(title, cancel, artist, all_versions=browse or expanded)
+    if expanded:
+        family = [s for s in found if base_title(s.title) == base_title(title)]
+        found = family or found[:5]
+    if artist and not browse:
+        from services.song_versions import artist_matches
+        named = [s for s in found if artist_matches(s, artist) and base_title(s.title) == base_title(title)]
+        if named:
+            # 括号里的完整别名也能定位，但保留模糊标记，仍需用户确认。
+            return [replace(s, clip=clip, lyric_query=(title, artist) if not s.fuzzy else None)
+                    for s in named]
     if not any(not song.fuzzy for song in found):
         # 只发送用户原本输入的歌名。本地候选、文件路径和选段歌词都留在本机。
         try:
@@ -287,7 +313,9 @@ def search(request: str | Order, cancel: Event) -> list[Song]:
         else:
             found = sorted(found, key=lambda s: key(s.artist) != key(artist))
             found = [s if key(s.artist) == key(artist) else replace(s, fuzzy=True) for s in found]
-    return [replace(s, clip=clip) for s in found]
+    return [replace(s, clip=clip, lyric_query=(title, artist) if (
+        s.path and not s.fuzzy and key(s.title) == key(title)
+        and (not artist or key(s.artist) == key(artist))) else None) for s in found]
 
 
 @dataclass
@@ -308,7 +336,12 @@ def prepare(song: Song, cancel: Event) -> Prepared:
         raise InterruptedError
     if song.discovery_only:
         raise ValueError("这条只有曲目信息，无法直接翻唱。")
-    if song.path and not song.clip:
+    end = None
+    if song.path and song.path.suffix.lower() == ".flac":
+        from services.song_link_cache import video_end
+        song.check_import()
+        end = video_end(song.path, cancel)
+    if song.path and not song.clip and end is None:
         return Prepared(song.source.prepare(song, cover.HOME / "songs", cancel))
     temp = cover.HOME / "temp"
     temp.mkdir(exist_ok=True)
@@ -328,10 +361,15 @@ def prepare(song: Song, cancel: Event) -> Prepared:
             lrc = ""
             if song.clip.kind != "range" and song.timeline and song.timeline.matches(song):
                 lrc = song.timeline.text
-            section = extract(path, target, song.clip, cancel, online_lrc=lrc)
+            section = extract(path, target, song.clip, cancel, online_lrc=lrc, song=song, end_limit=end)
             path = target
             if cancel.is_set():
                 raise InterruptedError
+        elif end is not None:
+            from services.song_clips import Clip, extract
+            target = folder / "音轨.wav"
+            extract(path, target, Clip("range", seconds=end), cancel)
+            path = target
         return Prepared(path, scratch, section)
     except Exception:
         scratch.cleanup()

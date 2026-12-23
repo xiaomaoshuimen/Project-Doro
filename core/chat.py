@@ -329,7 +329,14 @@ def present(turn, root, book, session):
     state = lifecycle.signal(text)
     # 一次测试不进入长期记忆。结束普通话题仍可保留用户明确分享的事实。
     if not (state == "结束" and "测试" in text) and state != "封存" and not lifecycle.playful(text):
-        save_suggestions(root / storage.MEMORIES, turn.memory, message, turn.suggestions, start,
+        # 只在本轮正常送达后消解「这版」。模型输入和聊天记录仍保留用户原话。
+        opinion = getattr(channel, "song_opinion", None)
+        memory_text = message
+        if opinion and opinion[0] == message:
+            from character import music_taste
+            if music_taste._enabled(root, turn.memory):
+                memory_text = opinion[1]
+        save_suggestions(root / storage.MEMORIES, turn.memory, memory_text, turn.suggestions, start,
                          attention=turn.importance, changes=turn.reaction.changes if turn.reaction else None,
                          today=replied_at.date().isoformat(), book=book, checked=turn.checked)
     else:

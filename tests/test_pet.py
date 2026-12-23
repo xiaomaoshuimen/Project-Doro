@@ -605,12 +605,12 @@ class TestPet(unittest.TestCase):
         self.wait(sub.isVisible)
         return menu, sub, sub.actions()[0].defaultWidget()
 
-    def test_right_click_size_replaces_diagnostics_and_leaves_four_settings(self):
+    def test_right_click_size_replaces_diagnostics_and_cloud_has_its_own_settings(self):
         dialog = SettingsDialog(self.pet)
         dialog.show()
         self.app.processEvents()
         rows = dialog.findChildren(QPushButton, "row")
-        self.assertEqual([r.accessibleName() for r in rows], ["聊天背景", "聊天记录", "长期记忆", "桌面感知"])
+        self.assertEqual([r.accessibleName() for r in rows], ["聊天背景", "聊天记录", "长期记忆", "云端显卡", "桌面感知"])
         self.assertTrue(all(r.height() >= 70 for r in rows))
         dialog.reject()
         menu = self.pet.make_menu()
@@ -715,6 +715,8 @@ class TestPet(unittest.TestCase):
         self.model.assert_not_called()
 
     def test_settings_pages_stay_visible_after_opening_near_taskbar(self):
+        self.enterContext(patch("services.compshare.configured", return_value=False))
+        self.enterContext(patch("services.cloud_cover.bindings", return_value={}))
         dialog = SettingsDialog(self.pet)
         dialog.show()
         self.app.processEvents()

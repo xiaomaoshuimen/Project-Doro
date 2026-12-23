@@ -52,8 +52,9 @@ class Machine:
         self.lease = {}
         self.cleanup_pending = False
 
-    def describe(self):
-        response = request("DescribeCompShareInstance", **ZONE, **{"UHostIds.0": self.id})
+    def describe(self, *, credentials=None):
+        response = request("DescribeCompShareInstance", credentials=credentials,
+                           **ZONE, **{"UHostIds.0": self.id})
         rows = [r for r in response.get("UHostSet", []) if r.get("UHostId") == self.id]
         if len(rows) != 1:
             raise Problem("找不到已绑定的云端实例，请检查账号和实例是否仍可用。")

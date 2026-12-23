@@ -16,6 +16,22 @@ class FeedbackTests(unittest.TestCase):
         self.now = Mock(return_value=0)
         self.feedback = Feedback(monotonic=self.now, rng=random.Random(12))
 
+    def test_learning_lines_follow_mood_and_scope_and_do_not_repeat(self):
+        for mood, pattern in (({"开心": 75}, "！"), ({"期待": 60}, "！"),
+                              ({"好奇": 70}, "怎么唱|好奇"),
+                              ({"害羞": 30, "开心": 80}, "偷偷|害羞|小声"),
+                              ({"担心": 42, "好奇": 80}, "安静|慢慢|陪你"),
+                              (None, "好呀|等会儿|嗯嗯")):
+            previous = None
+            for i in range(8):
+                line = self.feedback.learning_line(mood, clip=i >= 4)
+                self.assertIn("这段" if i >= 4 else "这首", line)
+                self.assertRegex(line, pattern)
+                wording = line.split(" (")[0].rstrip("。")
+                self.assertNotEqual(wording, previous)
+                previous = wording
+        self.now.assert_not_called()
+
     def test_song_lines_remember_each_scope_and_space_out_faces(self):
         previous = {}
         last_face = -4

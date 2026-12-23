@@ -5,6 +5,8 @@ from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
+from PySide6.QtCore import QPoint, Qt
+
 from tests import test_cover_ui as ui
 from tests.test_song_recordings import recording
 from core import chat
@@ -68,12 +70,18 @@ class ReplayTests(TestCase):
         card = self.panel.bubbles.itemAt(0).widget()
         self.assertIsInstance(card, SongCard)
         self.assertEqual(card.action.text(), "重听")
+        self.assertTrue(card.action.voice)
+        self.assertEqual(card.action.caption, "夏天的风")
+        self.assertEqual(card.action.clock, "2″")
+        self.assertEqual(card.action.width(), card.width())
         self.panel.entry.setText("未发送")
-        card.action.click()
+        ui.QTest.mouseClick(card.action, Qt.LeftButton, pos=QPoint(32, 14))
         self.player.play.assert_called_once_with(Path(self.output["mp3"]))
         self.assertEqual(card.action.text(), "暂停")
-        card.action.click()
+        self.assertTrue(card.action.pulse.isActive())
+        ui.QTest.mouseClick(card.action, Qt.LeftButton, pos=QPoint(94, 38))
         self.assertEqual(card.action.text(), "继续")
+        self.assertFalse(card.action.pulse.isActive())
         self.panel.song_bar.stop.click()
         self.assertEqual(card.action.text(), "重听")
         self.assertEqual(self.panel.entry.text(), "未发送")
@@ -89,6 +97,41 @@ class ReplayTests(TestCase):
     def assert_no_generation(self):
         self.command.assert_not_called()
         self.note.assert_not_called()
+
+    def test_imported_song_survives_restart_without_another_cloud_job(self):
+        from tests.test_song_import import SongImportTests
+        self.start()
+        chat = self.panel.dialogue.song_chat
+        chat.drop_file(SongImportTests.wav(self, "小雨 - 夏天的风.wav"))
+        self.wait(lambda: chat.import_card and chat.import_card.media)
+        self.submit("唱整首吧")
+        self.wait(lambda: self.player.play.called)
+        self.restart()
+        self.assertEqual(len(self.rows()), 1)
+        self.assertNotIn(str(self.root), str(self.rows()))
+        card = self.panel.bubbles.itemAt(0).widget()
+        self.assertEqual(card.name, "夏天的风")
+        card.action.click()
+        self.assertEqual(self.player.play.call_count, 2)
+        self.run_cloud.assert_called_once()
+
+    def test_changed_recording_cannot_be_replayed_or_cached_by_dragging_again(self):
+        from tests.test_song_import import SongImportTests
+        self.start()
+        chat = self.panel.dialogue.song_chat
+        source = SongImportTests.wav(self, "小雨 - 夏天的风.wav")
+        chat.drop_file(source)
+        self.wait(lambda: chat.import_card and chat.import_card.media)
+        self.submit("整首")
+        self.wait(lambda: self.player.play.called)
+        Path(self.output["mp3"]).write_bytes(b"wrong")
+        self.submit("再放一遍")
+        chat.drop_file(source)
+        self.wait(lambda: chat.import_card and chat.import_card.media)
+        self.submit("整首")
+        self.wait(lambda: not self.pet.cover_dialog.busy)
+        self.assertEqual(self.player.play.call_count, 1)
+        self.run_cloud.assert_called_once()
 
     def test_archive_with_empty_history_replays_without_creating_a_message(self):
         self.pet.show_panel()

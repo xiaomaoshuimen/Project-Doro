@@ -9,6 +9,7 @@ from services import diagnostics
 from ui.onboarding import IntroDialog
 from ui.settings.awareness import AwarenessPage
 from ui.settings.background import BackgroundPage
+from ui.settings.cloud import CloudPage
 from ui.settings.history import HistoryPage
 from ui.settings.memory import MemoryPage
 
@@ -17,6 +18,7 @@ MODULES = (
     ("聊天背景", "选择聊天窗口的背景图片", "image", BackgroundPage),
     ("聊天记录", "设置启动时的对话、保存位置或清空记录", "folder", HistoryPage),
     ("长期记忆", "查找、修改或删除 Doro 记住的事情", "memory", MemoryPage),
+    ("云端显卡", "配置优云智算 API，测试翻唱连接", "cloud", CloudPage),
     ("桌面感知", "判断忙闲，了解你的兴趣和临时需要", "awareness", AwarenessPage),
 )
 
@@ -68,7 +70,7 @@ def glyph(kind):
     """用矢量线条画小图标，避免依赖电脑是否安装了表情字体。"""
     colors = {"image": ("#e5efff", "#3167ca"),
               "folder": ("#e0f6f3", "#187e78"), "memory": ("#ffebef", "#c34a69"),
-              "awareness": ("#fff2d9", "#ae6818")}
+              "cloud": ("#eeeaff", "#7053c3"), "awareness": ("#fff2d9", "#ae6818")}
     bg, fg = colors.get(kind, ("#e8effc", "#52709e"))
     icon = QPixmap(88, 88)
     icon.fill(Qt.transparent)
@@ -89,6 +91,15 @@ def glyph(kind):
         p.drawPolyline([QPointF(11, 19), QPointF(11, 14), QPointF(19, 14),
                         QPointF(22, 17), QPointF(31, 17), QPointF(31, 20)])
         p.drawRoundedRect(QRectF(11, 19, 22, 12), 2.5, 2.5)
+    elif kind == "cloud":
+        path = QPainterPath(QPointF(15, 29))
+        path.cubicTo(7, 29, 6, 18, 14, 17)
+        path.cubicTo(16, 7, 30, 9, 30, 18)
+        path.cubicTo(38, 19, 37, 29, 30, 29)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawPolyline([QPointF(18, 22), QPointF(22, 18), QPointF(26, 22)])
+        p.drawLine(22, 18, 22, 26)
     elif kind == "awareness":
         p.drawRoundedRect(QRectF(11, 12, 22, 16), 3, 3)
         p.drawLine(18, 33, 26, 33)
@@ -252,12 +263,25 @@ class SettingsDialog(QDialog):
         self.card.show()
         self.actions.show()
         self.cancel_button.setText("关闭" if isinstance(self.page, MemoryPage) else "取消")
+        self.apply.setText("保存")
         self.apply.setEnabled(True)
-        if isinstance(self.page, MemoryPage):
+        if isinstance(self.page, CloudPage):
+            self.page.can_save.connect(self.cloud_action)
+            self.page.save_requested.connect(self.save)
+            self.cloud_action(False)
+            if self.page.stored:
+                self.page.test.setFocus()
+            else:
+                self.page.identity.setFocus()
+        elif isinstance(self.page, MemoryPage):
             self.apply.setEnabled(False)
             self.page.can_save.connect(self.apply.setEnabled)
             self.page.search.setFocus()
         self.resize_page()
+
+    def cloud_action(self, enabled):
+        self.apply.setText("保存密钥" if self.page.verified is not None else "验证并保存")
+        self.apply.setEnabled(enabled)
 
     def save(self):
         if self.page is None:
@@ -275,6 +299,8 @@ class SettingsDialog(QDialog):
         # 背景页在实际变化时返回事件名。弹窗关闭后再交给桌宠决定是否回应。
         if isinstance(result, str):
             self.pet.react(result)
+        elif isinstance(self.page, CloudPage):
+            self.pet.notify("云端显卡密钥已保存")
         elif not isinstance(self.page, BackgroundPage):
             self.pet.notify("设置已保存")
 

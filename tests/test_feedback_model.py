@@ -113,6 +113,8 @@ class FeedbackModelTests(unittest.TestCase):
         self.assertEqual(feedback._checked("song_ready", line), line)
         invalid = [
             ("song_ready", "我想唱给你的选段来啦！"),
+            ("song_ready", "我想先学一下，再唱给你呀。"),
+            ("clip_ready", "等我一下下，我想陪你听歌。"),
             ("clip_ready", "我想送你一整首歌。"),
             ("song_ready", "我给你准备好啦！"),
             ("clip_ready", "我给你唱歌的任务完成啦！"),

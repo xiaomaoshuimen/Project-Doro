@@ -226,6 +226,10 @@ class Dialogue(QObject):
         self.dispatch(text)
         return True
 
+    def changing_session(self):
+        return bool(self.current and turns.is_local(self.current) and not turns.is_query(self.current)
+                    and turns.control(self.current) != "resume")
+
     def accept(self, text):
         """按回车或点发送。每条先显示，空输入框再按一次立即交给聊天线程。"""
         if not self.online_label or self.panel.entry.preedit:
@@ -233,8 +237,7 @@ class Dialogue(QObject):
         if self.editing is not None:
             self.panel.set_state("先保存或取消修改", True)
             return False
-        if (self.current and turns.is_local(self.current) and not turns.is_query(self.current)
-                and turns.control(self.current) != "resume"):
+        if self.changing_session():
             return False  # 切换会话、二次确认和退出期间，保留输入框中的草稿。
         text = text.strip()
         if not text:
@@ -290,6 +293,10 @@ class Dialogue(QObject):
         if turns.is_local(text):
             return self.command(text)
 
+        return self.queue_chat(text)
+
+    def queue_chat(self, text, bubble=None):
+        """普通消息进入原有连发队列。异步判断过的消息复用已显示的气泡。"""
         restored_locked = []
         if self.paused_input:
             restored_locked = self._locked_items(self.paused_items, self.paused_input, "paused")
@@ -311,7 +318,8 @@ class Dialogue(QObject):
             self.messages[0:0] = restored_locked
             self.interrupt("drop")
 
-        bubble = self.panel.add_bubble(text, mine=True)
+        if bubble is None:
+            bubble = self.panel.add_bubble(text, mine=True)
         item = PendingMessage(text, bubble)
         for locked in restored_locked:
             locked.paired = item
@@ -496,6 +504,10 @@ class OperationReplies(QObject):
         event, self.waiting = self.waiting, ""
         if event:
             self._decide(event)
+
+    def song_learning(self, *, clip):
+        mood = emotions.load_mood(self.pet.settings.parent, beijing_now())
+        return self.policy.learning_line(mood, clip=clip)
 
     def song_ready(self, card, *, clip, cached):
         """卡片先播放，短句走原有的异步操作回应，不传入歌名、文件或聊天记录。"""

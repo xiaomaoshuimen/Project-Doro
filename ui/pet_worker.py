@@ -42,6 +42,7 @@ class ChatWorker(QObject):
         super().__init__()
         self.inbox = Queue()
         self.song_anchor = None
+        self.song_opinion = None
         self._book = None
         self._cleared = {}
         self._deferred_songs = []
@@ -224,6 +225,12 @@ class ChatWorker(QObject):
             raise EOFError
         if not confirmation:
             self.last = value
+            from core.interaction import channel
+            opinion, self.song_opinion = self.song_opinion, None
+            channel.song_opinion = None
+            if (opinion and self.song_anchor and opinion[0] == self.song_anchor
+                    and opinion[1] == value and monotonic() < opinion[3]):
+                channel.song_opinion = (value, opinion[2])
         return value
 
     def deliver(self, parts, energy, importance):

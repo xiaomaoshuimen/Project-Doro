@@ -79,8 +79,8 @@ def _entry(root, name):
         if (not isinstance(original, str) or not original or original != original.strip(" .")
                 or not original.isprintable() or title[1] != original + "-试唱"):
             raise ValueError(_INVALID)
-        return stamp, dict(title=original, detail=f"试唱 · {seconds:.1f} 秒", ref=ref)
-    return stamp, dict(title=title[1], detail=f"{when:%m/%d %H:%M} · {mins:02}:{secs:02}", ref=ref)
+        return stamp, dict(title=original, detail=f"试唱 · {seconds:.1f} 秒", ref=ref), seconds
+    return stamp, dict(title=title[1], detail=f"{when:%m/%d %H:%M} · {mins:02}:{secs:02}", ref=ref), seconds
 
 
 _BAD_ENTRY = (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError)
@@ -103,7 +103,7 @@ def catalog(*, cancel=None) -> list[dict]:
     except (OSError, ValueError):
         return []
     found.sort(key=lambda pair: (pair[0], pair[1]["ref"]["folder"]), reverse=True)
-    return [item for _, item in found]
+    return [item for _, item, _ in found]
 
 
 def _recording_title(label, requested):
@@ -154,44 +154,52 @@ def find_recordings(title, cancel, artist="") -> list[dict]:
 
 def capture(output: dict) -> dict:
     """生成成品后的轻量登记。只接受本地输出目录的直接子目录。"""
+    return capture_with_duration(output)[0]
+
+
+def capture_with_duration(output: dict) -> tuple[dict, float]:
+    """播放时长取自已校验的成品报告，录音引用和旧存档格式保持不变。"""
     try:
         root = _root()
         folder, mp3 = Path(output["folder"]), Path(output["mp3"])
         if folder.parent != root or mp3.parent != folder:
             raise ValueError(_INVALID)
-        _, item = _entry(root, folder.name)
+        _, item, seconds = _entry(root, folder.name)
         if item["ref"]["mp3"] != mp3.name:
             raise ValueError(_INVALID)
-        return item["ref"]
+        return item["ref"], seconds
     except _BAD_ENTRY as exc:
         raise ValueError(_INVALID) from exc
 
 
-def _checked_file(ref):
+def _checked_recording(ref):
     if type(ref) is not dict or ref.keys() != {"folder", "mp3", "sha256"}:
         raise ValueError(_INVALID)
     if not all(type(value) is str for value in ref.values()):
         raise ValueError(_INVALID)
     root = _root()
-    _, item = _entry(root, ref["folder"])
+    _, item, seconds = _entry(root, ref["folder"])
     if item["ref"] != ref:
         raise ValueError(_INVALID)
-    return root / ref["folder"] / ref["mp3"]
+    return root / ref["folder"] / ref["mp3"], seconds
 
 
 def available(ref: dict) -> bool:
     """快速判断记录是否仍在，对内容被替换的检查留给 resolve。"""
+    return duration(ref) is not None
+
+
+def duration(ref: dict) -> float | None:
     try:
-        _checked_file(ref)
-        return True
+        return _checked_recording(ref)[1]
     except _BAD_ENTRY:
-        return False
+        return None
 
 
 def resolve(ref: dict) -> dict:
     """重听前核验成品，找不到录音时不得自动重新生成。"""
     try:
-        mp3 = _checked_file(ref)
+        mp3, _ = _checked_recording(ref)
         with mp3.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != ref["sha256"]:
                 raise ValueError(_INVALID)

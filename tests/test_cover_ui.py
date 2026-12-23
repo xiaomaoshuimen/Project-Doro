@@ -225,10 +225,13 @@ class CoverUITests(unittest.TestCase):
             return run.return_value.copy()
         run.side_effect = observe
         self.pet.show_panel()
+        self.enterContext(patch("services.douyin_audio.import_link", side_effect=ValueError("取不到视频音轨。")))
         self.chat("听歌吧 《夏天的风》 https://v.douyin.com/6Xn9gpA1LSE/")
+        self.wait(lambda: self.pet.cover_dialog is not None)
         dialog = self.pet.cover_dialog
         self.wait(lambda: not dialog.busy)
         self.assertNotIn("6Xn9gp", "".join(self.lines()))
+        self.assertIn("和视频里的剪辑可能不同", self.lines()[-1])
         self.assertIn("云端会计费", self.lines()[-1])
         self.chat("第二首整首")
         self.assertEqual(dialog.segment.value().kind, "excerpt")
@@ -340,7 +343,10 @@ class CoverUITests(unittest.TestCase):
         d = self.pet.cover_dialog
         self.wait(lambda: not d.busy)
         card = self.panel.dialogue.song_chat.card
-        self.assertEqual(len(self.lines()), 2)
+        self.assertEqual(len(self.lines()), 3)
+        self.assertRegex(self.lines()[1], "先听|先学")
+        self.assertTrue(card.action.voice)
+        self.assertEqual(card.action.caption, "夏天的风")
         self.assertTrue(d.playback_active)
         self.assertEqual(card.action.text(), "暂停")
         plan = request.call_args.args[1]
@@ -349,7 +355,7 @@ class CoverUITests(unittest.TestCase):
         self.panel.entry.setText("待发草稿")
         self.pet.worker.feedback_ready.emit(plan, "这首我想挨着你一起听呀～")
         self.pet.worker.feedback_ready.emit(plan, "迟到的重复回应")
-        self.assertEqual(self.lines()[2:], ["这首我想挨着你一起听呀～"])
+        self.assertEqual(self.lines()[3:], ["这首我想挨着你一起听呀～"])
         card.action.click()
         self.assertEqual(card.action.text(), "继续")
         self.assertEqual(self.panel.song_bar.pause.text(), "继续")
@@ -362,11 +368,32 @@ class CoverUITests(unittest.TestCase):
         self.assertTrue(d.playback_active)
         self.assertEqual(card.action.text(), "暂停")
         self.assertEqual(self.panel.entry.text(), "待发草稿")
-        self.assertEqual(len(self.lines()), 3)
+        self.assertEqual(len(self.lines()), 4)
         self.assertEqual(self.player.play.call_count, 2)
         self.assertTrue(self.pet.worker.inbox.empty())
         run.assert_called_once()
         request.assert_called_once()
+
+    def test_mood_is_read_before_and_after_singing_without_a_second_model_call(self):
+        run = self.fake_cloud()
+        finish = Event()
+        self.addCleanup(finish.set)
+        run.side_effect = lambda *args: run.return_value if finish.wait(4) else None
+        request = self.enterContext(patch.object(self.pet.worker, "request_feedback", return_value=False))
+        mood = self.enterContext(patch("ui.dialogue.emotions.load_mood", return_value={"害羞": 55}))
+        self.pet.show_panel()
+        self.chat("唱《夏天的风》")
+        self.wait(lambda: run.called)
+        self.assertRegex(self.lines()[-1], "偷偷|害羞|小声")
+        request.assert_not_called()
+        mood.return_value = {"期待": 60}
+        finish.set()
+        self.wait(lambda: self.player.play.called)
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[2], mood.return_value)
+        self.assertEqual(self.lines()[-1], request.call_args.args[1].fallback)
+        self.assertIn("播放中", self.lines()[-2])
+        self.assertEqual(len(self.lines()), 4)
 
     def test_slow_song_note_falls_back_once_and_never_crosses_chats(self):
         self.fake_cloud()
@@ -377,7 +404,7 @@ class CoverUITests(unittest.TestCase):
         plan = request.call_args.args[1]
         self.pet.feedback._timeout()
         self.pet.worker.feedback_ready.emit(plan, "旧请求")
-        self.assertEqual(self.lines()[2:], [plan.fallback])
+        self.assertEqual(self.lines()[3:], [plan.fallback])
         d.cache.clear()
         self.chat("唱《夏天的风》")
         self.wait(lambda: not d.busy)
@@ -474,7 +501,7 @@ class CoverUITests(unittest.TestCase):
         self.assertFalse(d.playback_active)
         self.assertEqual(d.play.text(), "播放")
         self.assertEqual(self.panel.entry.text(), "还没写完")
-        self.assertEqual(self.lines(), [before[0], before[1].replace("播放中", "已唱好"), before[2]])
+        self.assertEqual(self.lines(), [line.replace("播放中", "已唱好") for line in before])
         self.player.play.assert_called_once()
         self.launch.assert_not_called()
         run.assert_called_once()
@@ -649,7 +676,7 @@ class CoverUITests(unittest.TestCase):
             return run.return_value
         run.side_effect = work
         announced = []
-        self.player.play.side_effect = lambda path: announced.append(self.lines()[1]) or True
+        self.player.play.side_effect = lambda path: announced.append(self.lines()[-1]) or True
         self.pet.show_panel()
         order = "Doro，给我唱一首《夏天的风》吧～"
         self.chat(order)
@@ -660,8 +687,13 @@ class CoverUITests(unittest.TestCase):
         card = self.panel.bubbles.itemAt(1).widget()
         self.assertIsInstance(card, SongCard)
         self.assertEqual(card.status.text(), "准备中")
+        self.assertTrue(card.isHidden())
         self.assertFalse(card.action.isEnabled())
         self.wait(lambda: d.progress.value() == 37)
+        self.assertTrue(card.isHidden())
+        self.assertRegex(self.lines()[-1], "先听|先学")
+        self.panel.dialogue.song_chat.learning(None)
+        self.assertEqual(len(self.lines()), 3)
         self.assertFalse(self.panel.song_bar.isVisible())
         self.chat("暂停播放")
         self.chat("继续播放")
@@ -681,9 +713,11 @@ class CoverUITests(unittest.TestCase):
         self.wait(lambda: not d.busy)
         self.assertFalse(d.isVisible())
         self.assertIn("准备好啦", announced[0])
-        self.assertIs(self.panel.bubbles.itemAt(1).widget(), card)
+        self.assertIs(self.panel.bubbles.itemAt(self.panel.bubbles.count() - 2).widget(), card)
+        self.assertTrue(card.action.isVisible())
+        self.assertTrue(card.action.voice)
         self.assertEqual(card.action.text(), "暂停")
-        self.assertIn("我今天有件好事", self.lines()[-2])
+        self.assertIn("我今天有件好事", self.lines()[-3])
         self.assertEqual(self.panel.entry.text(), "还没打完呢")
         self.assertEqual(self.panel.dialogue.lines, ["我今天有件好事"])
         self.player.play.assert_called_once_with(self.root / "mix.mp3")
@@ -697,6 +731,7 @@ class CoverUITests(unittest.TestCase):
         self.chat(order)
         self.wait(lambda: not d.busy)
         self.assertEqual(self.player.play.call_count, 3)
+        self.assertEqual(sum("先学" in line or "先听" in line for line in self.lines()), 1)
         run.assert_called_once()
         self.command.assert_not_called()
         self.launch.assert_not_called()

@@ -71,6 +71,30 @@ _CLIP_LINES = (
     "嘿嘿，就这几句，咱俩一起哼！",
 )
 
+# 开唱前立刻接话，唱好后再读一次情绪。两次之间用户可能聊了新的事。
+_LEARNING = {
+    "quiet": (
+        "嗯，让我先安静听一听{scope}。", "好呀，我先听听{scope}，慢慢学。",
+        "我先学学{scope}，待会儿陪你听。",
+    ),
+    "shy": (
+        "唔，让我先偷偷学一下{scope}嘛。", "有点害羞诶，我先听听{scope}～",
+        "那我先小声学学{scope}呀～",
+    ),
+    "curious": (
+        "咦，{scope}是怎么唱的呀？我先听听～", "让我先听听{scope}，我有点好奇啦～",
+        "我先学学{scope}，想试试怎么唱好听～",
+    ),
+    "bright": (
+        "好耶！我先听听{scope}～", "嘿嘿，我先学学{scope}，等我一下下！",
+        "轮到我唱啦！我先听一遍{scope}～",
+    ),
+    "gentle": (
+        "好呀，我先听听{scope}～", "让我先学一学{scope}，等会儿唱给你听呀。",
+        "嗯嗯，{scope}我先听一遍，等我一下下～",
+    ),
+}
+
 
 @dataclass(frozen=True)
 class Plan:
@@ -110,7 +134,25 @@ class Feedback:
         self._face_gap = 0
         self._recent = deque(maxlen=5)
         self._last_song = {}
+        self._last_learning = {}
         self._song_face_gap = 0
+
+    def learning_line(self, mood=None, *, clip=False) -> str:
+        """按当前心情选择 Doro 的开场白，不读取歌名、文件名或私聊。"""
+        mood = mood or {}
+        _, bias = _tone(mood)
+        if bias < 0:
+            quiet = max(mood.get(k, 0) for k in ("难过", "担心", "生气"))
+            group = "shy" if mood.get("害羞", 0) > quiet else "quiet"
+        elif bias > 0:
+            group = "curious" if mood.get("好奇", 0) >= 45 and mood.get("开心", 0) < 50 else "bright"
+        else:
+            group = "gentle"
+        choices = [s for s in _LEARNING[group] if s != self._last_learning.get(group)]
+        phrase = self._rng.choice(choices)
+        self._last_learning[group] = phrase
+        line = phrase.format(scope="这段" if clip else "这首")
+        return self._song_face(line, mood)
 
     def song_line(self, mood=None, *, clip=False) -> str:
         """歌曲卡片后的独立短句。整首和片段各自避开上一次的措辞。"""
@@ -119,9 +161,12 @@ class Feedback:
         index = self._rng.choice([i for i in options if i != self._last_song.get(clip)])
         self._last_song[clip] = index
         line = (_CLIP_LINES if clip else _SONG_LINES)[index]
+        return self._song_face(line, mood)
+
+    def _song_face(self, line, mood):
         if self._song_face_gap:
             self._song_face_gap -= 1
-        elif self._rng.random() < .15:
+        elif len(line) <= 14 and self._rng.random() < .15:
             face = "(〃▽〃)" if mood.get("害羞", 0) >= 12 else "(｡･ω･｡)"
             line = line.rstrip("。") + " " + face
             self._song_face_gap = 3

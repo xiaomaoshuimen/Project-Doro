@@ -26,6 +26,12 @@ class Clip:
     seconds: float = 25
     start: float = 0
     lyric: str = ""
+    occurrence: int = 0  # 0 选证据最充分的一段，-1 选择最后一段
+    fixed: bool = False
+
+    @property
+    def natural(self):
+        return self.kind == "chorus" and self.seconds == 25 and not self.fixed
 
 
 def _check(cancel):
@@ -230,7 +236,21 @@ def _from_audio(source, clip, cancel):
     return first / 2, "按重复乐段估计副歌"
 
 
-def _write(source, dest, start, seconds, cancel):
+def _fade(piece, offset, length):
+    """只复制首尾的少量双声道 PCM，减少硬切的爆音。"""
+    attack, release = int(.04 * RATE), int(.14 * RATE)
+    if offset >= attack and offset + len(piece) // 2 <= length - release:
+        return piece
+    samples = memoryview(bytearray(piece.cast("B"))).cast("h")
+    for i in range(0, len(samples), 2):
+        pos = offset + i // 2
+        gain = min(1., pos / attack, (length - 1 - pos) / release)
+        samples[i] = round(samples[i] * gain)
+        samples[i+1] = round(samples[i+1] * gain)
+    return samples
+
+
+def _write(source, dest, start, seconds, cancel, *, fade=False):
     begin, length = round(start * RATE), round(seconds * RATE)
     pos = written = 0
     heard = False
@@ -244,6 +264,8 @@ def _write(source, dest, start, seconds, cancel):
                 piece = pcm[2 * a:2 * b]
                 if not heard:
                     heard = any(abs(v) > 4 for v in piece)
+                if fade:
+                    piece = _fade(piece, written, length)
                 wav.writeframesraw(piece.cast("B"))
                 written += b - a
             if written == length:
@@ -257,7 +279,7 @@ def _write(source, dest, start, seconds, cancel):
 
 
 def extract(source: Path, target: Path, clip: Clip, cancel: Event, *,
-            online_lrc: str = "") -> tuple[float, float, str]:
+            online_lrc: str = "", song=None, end_limit: float | None = None) -> tuple[float, float, str]:
     """剪出本地 WAV，返回起点、实际秒数和定位方式。失败或取消不留下部分成品。"""
     _check(cancel)
     if (clip.kind not in ("range", "lyric", "chorus", "excerpt")
@@ -268,7 +290,11 @@ def extract(source: Path, target: Path, clip: Clip, cancel: Event, *,
         if (not _local_media(source)
                 or not cover._local(target) or not cover._local(target.resolve())):
             raise ValueError("请选一份本机的歌曲或视频。")
-        if clip.kind == "range":
+        seconds = clip.seconds
+        if clip.kind == "chorus" and (song is not None or clip.natural or clip.occurrence):
+            from services.chorus import select
+            start, seconds, method = select(source, clip, cancel, online_lrc=online_lrc, song=song)
+        elif clip.kind == "range":
             start, method = clip.start, "指定时间"
         else:
             sidecar = source.with_suffix(".lrc")
@@ -282,9 +308,13 @@ def extract(source: Path, target: Path, clip: Clip, cancel: Event, *,
             else:
                 start, method = _from_audio(source, clip, cancel)
         _check(cancel)
+        if end_limit is not None:
+            seconds = min(seconds, end_limit - start)
+            if seconds < .7:
+                raise ValueError("这段已经到抖音片尾啦，试试往前选一段吧。")
         with target.open("xb") as dest:
             created = True
-            written = _write(source, dest, start, clip.seconds, cancel)
+            written = _write(source, dest, start, seconds, cancel, fade=clip.kind == "chorus")
         created = False
         return start, written, method
     except InterruptedError:

@@ -55,6 +55,18 @@ class FuzzyChatTests(TestCase):
         self.assertEqual(card.name, "浪人琵琶")
         self.player.play.assert_called_once()
 
+    def test_yes_on_fuzzy_title_requires_new_consent_after_switching_to_cloud(self):
+        dialog = self.pet.cover_controls()
+        dialog.cloud.setChecked(False)
+        self.order("唱《夏天的枫》")
+        dialog.cloud.setChecked(True)
+        self.chat("对，就是这首")
+        self.run_cloud.assert_not_called()
+        self.assertIn("云端翻唱会计费", self.lines()[-1])
+        self.order("好呀")
+        self.run_cloud.assert_called_once()
+        self.assertEqual(self.run_cloud.call_args.args[0], self.track)
+
     def test_button_respects_cloud_change_and_cannot_charge_twice(self):
         d = self.pet.cover_controls()
         d.cloud.setChecked(False)

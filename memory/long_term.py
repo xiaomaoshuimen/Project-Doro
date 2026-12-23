@@ -13,6 +13,7 @@ from memory.conversations import get_last_message, load_book
 from memory import impressions
 from memory.extraction import PRIVATE, blocked, eligible_parts, identity_key, local_kind, match_quote, model_parts
 from memory.facts import fact_states, past_statement, trim_tone
+from memory.song_preferences import parse as song_preference
 from time_system.network_clock import beijing_now
 from services import diagnostics, history_store
 from services.storage import save_json
@@ -101,6 +102,19 @@ def normalized(text):
     return re.sub(r"\s+", "", text).rstrip("。！!.").casefold()
 
 
+def _memory_states(text):
+    """每首歌只保留一个首选。不喜欢某个版本只排除这一版，其他版本不受影响。"""
+    preference = song_preference(text)
+    if not preference:
+        return fact_states(text)
+    title, version, liked = preference
+    title, version = normalized(title), normalized(version)
+    states = {f"歌曲版本:{title}:{version}": "喜欢" if liked else "不喜欢"}
+    if liked:
+        states[f"首选版本:{title}"] = version
+    return states
+
+
 def mark_previous(items):
     """旧版把相反的喜好存成两条。按记录顺序判断，不以重读时间刷新。"""
     latest = {}
@@ -110,7 +124,7 @@ def mark_previous(items):
         if past_statement(item["text"]):
             item["ended"] = item["date"]
             continue
-        states = fact_states(item["text"])
+        states = _memory_states(item["text"])
         for key, value in states.items():
             if key in latest and latest[key][0] != value and item["source"] == "自动":
                 item["ended"] = latest[key][1]
@@ -153,12 +167,12 @@ def remember(data, text, start, kind="手记", number=None, *, attention=50, emo
     # 改正以前的记录仍然是改历史。手动修正文字时不保留被替换的原文和旧统计。
     ended = (target or {}).get("ended") or (today if past_statement(text) else None)
     key = profile_key(text)
-    states = fact_states(text)
+    states = _memory_states(text)
     previous = []
     for item in data["items"]:
         if number == item["id"] or bool(ended) != bool(item.get("ended")):
             continue
-        old_states = fact_states(item["text"])
+        old_states = _memory_states(item["text"])
         identical = normalized(item["text"]) == normalized(text)
         if identical or (states and states == old_states and not manual):
             if number is not None:
@@ -470,7 +484,7 @@ def _candidates(parts, suggestions, message):
         split = [p.strip() for p in re.split("[，,]", quote)]
         if len(split) < 2:
             continue
-        if all(p in local for p in split) or any(profile_key(p) for p in split if p in local):
+        if all(p in local for p in split) or any(profile_key(p) or song_preference(p) for p in split if p in local):
             del proposed[quote]
             for part in split:
                 if part in local and (part not in proposed or decision[0] in ("不记", "线索")):
@@ -493,7 +507,7 @@ def _candidates(parts, suggestions, message):
             if observation and part not in clues:
                 clues.append(part)
             continue
-        states = fact_states(part)
+        states = _memory_states(part)
         key = tuple(sorted(states)) or profile_key(part) or ("原话", normalized(trim_tone(part)))
         facts[key] = _Choice(index, part, kind, value, part in proposed)
 
